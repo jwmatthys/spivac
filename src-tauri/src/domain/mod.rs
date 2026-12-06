@@ -72,6 +72,10 @@ id_type!(
 
 pub type Extensions = BTreeMap<String, Value>;
 
+pub(crate) fn valid_integer(value: u64) -> bool {
+    value <= 9_007_199_254_740_991
+}
+
 fn required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,

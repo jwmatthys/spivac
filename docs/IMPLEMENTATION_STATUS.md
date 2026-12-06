@@ -12,11 +12,11 @@ integration.
 | Module | Current implementation |
 | --- | --- |
 | `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command, and playback records. |
-| `session` | Format 1.0 manifest parsing and validation, ZIP save/load, duplicate JSON-key rejection, and asset length/SHA-256 verification during save. Nested extension fields are preserved in the tested cases. |
+| `session` | Format 1.0 manifest parsing and validation, ZIP save/load, duplicate JSON-key rejection, asset length/SHA-256 verification during save, and multi-chunk round trips. Nested extension fields are preserved in the tested cases. |
 | `analysis` | On-demand JSONL chunk loading and verification; frame, observation and track lookup; explicit full-analysis verification. |
 | `graph` | DAG construction, topological ordering, node and selection-reference validation, and cycle detection. |
 | `workspace` | Transient interaction state and validated, atomic workspace commits, undo, redo, and transactions that append immutable project objects. |
-| `evaluation` | Initial source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation, with captured and live selections and evaluator-local memoization. |
+| `evaluation` | Initial source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation, with captured and live selections, scoped temporal frame evaluation and evaluator-local memoization. |
 | `tests/core_integration.rs` | Persistence and evaluation without the source audio, track/observation lookup, and branch/redo history round trips. |
 
 Analysis tracks are treated as inferred continuity, not voices or instruments.
@@ -30,8 +30,8 @@ Core-only tests:
 cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
 ```
 
-Result: **32 passed**: 3 domain, 8 session, 5 graph, 5 workspace,
-8 evaluation, and 3 integration tests. This is below the requested minimums
+Result: **42 passed**: 3 domain, 12 session, 5 graph, 5 workspace,
+13 evaluation, and 4 integration tests. This is below the requested minimums
 of 50 domain, 50 session, 50 evaluation and 25 integration tests. No
 coverage percentage has been measured.
 
@@ -47,18 +47,23 @@ the new core.
    extension preservation across all supported structures, references,
    corruption cases, linked sources, resource limits and multi-chunk
    invariants. Passing the documented example is not full conformance.
-2. Replace whole-analysis graph evaluation with bounded, scoped lazy
-   evaluation. The current source evaluator verifies every chunk and
-   materializes all frames; intermediate node views are also retained.
-   Chunk access itself is lazy, but this does not meet the caching model's
-   large-analysis and interactive-edit requirements.
+2. Complete bounded, scoped lazy evaluation. `evaluate_frames` requests only
+   overlapping chunks for frame-local paths; freeze requests the resolved
+   frame and its neighbors, extending the search for equal timestamps.
+   Captured selections currently fall back to whole-input evaluation. Full
+   evaluation still verifies and materializes all frames; both full and
+   scoped intermediate views are retained without a memory budget.
+   Scoped reads validate the chunks they touch, but full cross-chunk
+   integrity requires `verify_all()`. Additional boundary and selection
+   equivalence tests are needed.
 3. Implement bounded, dependency-aware cache reuse and invalidation across
    immutable revisions and branches. The existing cache is local to one
    evaluator and is not the specified cross-revision cache.
 4. Expand meaningful tests to the requested minimums, including diverse
    multi-chunk corruption cases, selection and transformation edge cases,
    transaction failure, branch switching, comparison slots, undo/redo and
-   save/reload. Measure coverage separately.
+   save/reload. Measure coverage separately and add the requested cache
+   benchmarks; no performance benchmarks have been run.
 5. Verify the default desktop build and cross-platform behavior on machines
    with the native Tauri prerequisites installed.
 

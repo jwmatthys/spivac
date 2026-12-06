@@ -1,4 +1,4 @@
-use crate::domain::{Analysis, AnalysisFrame, Observation, ObservationId, TrackId};
+use crate::domain::{valid_integer, Analysis, AnalysisFrame, Observation, ObservationId, TrackId};
 use crate::session::parse_unique_json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
@@ -87,6 +87,7 @@ impl AnalysisStore {
                 .checked_add(frames.len() as u64)
                 .ok_or_else(|| invalid(&descriptor.path, "frame index overflow"))?;
             if frame.frame_index != expected
+                || !valid_integer(frame.sample_index)
                 || !frame.timestamp_seconds.is_finite()
                 || frame.timestamp_seconds < 0.0
                 || previous_time.is_some_and(|time| frame.timestamp_seconds < time)

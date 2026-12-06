@@ -42,6 +42,7 @@ pub struct Evaluator<'a> {
     selections: &'a [Selection],
     analyses: BTreeMap<AnalysisId, AnalysisStore>,
     cache: BTreeMap<NodeId, Arc<ComputedView>>,
+    range_cache: BTreeMap<(NodeId, u64, u64), Arc<ComputedView>>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -68,11 +69,16 @@ impl<'a> Evaluator<'a> {
             selections: &session.selections,
             analyses,
             cache: BTreeMap::new(),
+            range_cache: BTreeMap::new(),
         })
     }
 
     pub fn clear_cache(&mut self) {
         self.cache.clear();
+        self.range_cache.clear();
+        for store in self.analyses.values_mut() {
+            store.clear_cache();
+        }
     }
 
     pub fn evaluate(&mut self, target: &NodeId) -> Result<Arc<ComputedView>, EvaluationError> {
@@ -89,7 +95,9 @@ impl<'a> Evaluator<'a> {
                     .graph
                     .get(&id)
                     .ok_or_else(|| EvaluationError::Invalid(format!("missing node {id}")))?;
-                pending.extend(node.inputs.iter().cloned());
+                if !matches!(node.operation, Transformation::Freeze { .. }) {
+                    pending.extend(node.inputs.iter().cloned());
+                }
             }
         }
         for id in self.graph.topological_order()? {
@@ -131,6 +139,98 @@ impl<'a> Evaluator<'a> {
                         frames,
                     }
                 }
+                Transformation::Freeze {
+                    requested_seconds,
+                    resolved_frame_index,
+                    resolved_seconds,
+                    ..
+                } => {
+                    let input_id = node.inputs.first().ok_or_else(|| {
+                        EvaluationError::Invalid(format!("missing input for {id}"))
+                    })?;
+                    let count = self.temporal_frame_count(input_id)?;
+                    if *resolved_frame_index >= count {
+                        return Err(EvaluationError::Invalid(
+                            "freeze frame outside analysis".into(),
+                        ));
+                    }
+                    let start = resolved_frame_index.saturating_sub(1);
+                    let end = resolved_frame_index.saturating_add(2).min(count);
+                    let input = self.evaluate_frames(input_id, start, end)?;
+                    let frame = input
+                        .frames
+                        .iter()
+                        .find(|frame| frame.frame_index == *resolved_frame_index)
+                        .ok_or_else(|| {
+                            EvaluationError::Invalid("resolved freeze frame missing".into())
+                        })?;
+                    if (*resolved_frame_index == 0 && *requested_seconds < frame.timestamp_seconds)
+                        || (*resolved_frame_index + 1 == count
+                            && *requested_seconds > frame.timestamp_seconds)
+                        || input
+                            .frames
+                            .windows(2)
+                            .any(|pair| pair[0].timestamp_seconds > pair[1].timestamp_seconds)
+                    {
+                        return Err(EvaluationError::Invalid(
+                            "freeze time outside analysis or timestamps out of order".into(),
+                        ));
+                    }
+                    let mut candidates = input.frames.clone();
+                    // A run of equal timestamps can extend beyond the immediate
+                    // neighbor. Find the next distinct time before resolving.
+                    if *requested_seconds > frame.timestamp_seconds {
+                        let mut next = end;
+                        while candidates
+                            .last()
+                            .is_some_and(|last| last.timestamp_seconds == frame.timestamp_seconds)
+                            && next < count
+                        {
+                            let more = self.evaluate_frames(input_id, next, next + 1)?;
+                            let next_frame = more.frames.first().ok_or_else(|| {
+                                EvaluationError::Invalid("missing freeze neighbor".into())
+                            })?;
+                            if next_frame.timestamp_seconds < frame.timestamp_seconds {
+                                return Err(EvaluationError::Invalid(
+                                    "freeze timestamps out of order".into(),
+                                ));
+                            }
+                            candidates.push(next_frame.clone());
+                            next += 1;
+                        }
+                        if candidates
+                            .last()
+                            .is_some_and(|last| last.timestamp_seconds == frame.timestamp_seconds)
+                        {
+                            return Err(EvaluationError::Invalid(
+                                "freeze time outside analysis".into(),
+                            ));
+                        }
+                    }
+                    let nearest = candidates
+                        .iter()
+                        .min_by(|a, b| {
+                            (a.timestamp_seconds - requested_seconds)
+                                .abs()
+                                .total_cmp(&(b.timestamp_seconds - requested_seconds).abs())
+                                .then_with(|| a.timestamp_seconds.total_cmp(&b.timestamp_seconds))
+                                .then_with(|| a.frame_index.cmp(&b.frame_index))
+                        })
+                        .ok_or_else(|| {
+                            EvaluationError::Invalid("cannot freeze an empty analysis".into())
+                        })?;
+                    if nearest.frame_index != *resolved_frame_index
+                        || frame.timestamp_seconds != *resolved_seconds
+                    {
+                        return Err(EvaluationError::Invalid(
+                            "freeze resolution does not match input".into(),
+                        ));
+                    }
+                    ComputedView {
+                        kind: MaterialKind::Static,
+                        frames: vec![frame.clone()],
+                    }
+                }
                 _ => {
                     let input_id = node.inputs.first().ok_or_else(|| {
                         EvaluationError::Invalid(format!("missing input for {id}"))
@@ -141,68 +241,7 @@ impl<'a> Evaluator<'a> {
                     if !node.enabled {
                         (**input).clone()
                     } else {
-                        match &node.operation {
-                            Transformation::Freeze {
-                                requested_seconds,
-                                resolved_frame_index,
-                                resolved_seconds,
-                                ..
-                            } => {
-                                let first = input.frames.first().ok_or_else(|| {
-                                    EvaluationError::Invalid(
-                                        "cannot freeze an empty analysis".into(),
-                                    )
-                                })?;
-                                let last = input.frames.last().ok_or_else(|| {
-                                    EvaluationError::Invalid(
-                                        "cannot freeze an empty analysis".into(),
-                                    )
-                                })?;
-                                if *requested_seconds < first.timestamp_seconds
-                                    || *requested_seconds > last.timestamp_seconds
-                                {
-                                    return Err(EvaluationError::Invalid(
-                                        "freeze time outside analysis".into(),
-                                    ));
-                                }
-                                let frame = input
-                                    .frames
-                                    .iter()
-                                    .min_by(|a, b| {
-                                        (a.timestamp_seconds - requested_seconds)
-                                            .abs()
-                                            .total_cmp(
-                                                &(b.timestamp_seconds - requested_seconds).abs(),
-                                            )
-                                            .then_with(|| {
-                                                a.timestamp_seconds.total_cmp(&b.timestamp_seconds)
-                                            })
-                                            .then_with(|| a.frame_index.cmp(&b.frame_index))
-                                    })
-                                    .ok_or_else(|| {
-                                        EvaluationError::Invalid(
-                                            "cannot freeze an empty analysis".into(),
-                                        )
-                                    })?;
-                                if frame.frame_index != *resolved_frame_index
-                                    || frame.timestamp_seconds != *resolved_seconds
-                                {
-                                    return Err(EvaluationError::Invalid(
-                                        "freeze resolution does not match input".into(),
-                                    ));
-                                }
-                                ComputedView {
-                                    kind: MaterialKind::Static,
-                                    frames: vec![frame.clone()],
-                                }
-                            }
-                            Transformation::Source { .. } => {
-                                return Err(EvaluationError::Invalid(
-                                    "unexpected source node".into(),
-                                ))
-                            }
-                            operation => self.apply(input_id, input, operation)?,
-                        }
+                        self.apply(input_id, input, &node.operation)?
                     }
                 }
             };
@@ -212,6 +251,181 @@ impl<'a> Evaluator<'a> {
             .get(target)
             .cloned()
             .ok_or_else(|| EvaluationError::Invalid(format!("target {target} was not evaluated")))
+    }
+
+    fn temporal_frame_count(&self, target: &NodeId) -> Result<u64, EvaluationError> {
+        let mut current = target;
+        loop {
+            let node = self
+                .graph
+                .get(current)
+                .ok_or_else(|| EvaluationError::Invalid(format!("missing node {current}")))?;
+            if node.output_kind != MaterialKind::Temporal {
+                return Err(EvaluationError::Invalid(
+                    "frame scope requires temporal material".into(),
+                ));
+            }
+            if let Transformation::Source { analysis_id, .. } = &node.operation {
+                return self
+                    .analyses
+                    .get(analysis_id)
+                    .map(|store| store.metadata().frame_count)
+                    .ok_or_else(|| {
+                        EvaluationError::Invalid(format!("missing analysis store {analysis_id}"))
+                    });
+            }
+            current = node
+                .inputs
+                .first()
+                .ok_or_else(|| EvaluationError::Invalid(format!("missing input for {current}")))?;
+        }
+    }
+
+    /// Evaluate a half-open range of temporal analysis frame indices.
+    pub fn evaluate_frames(
+        &mut self,
+        target: &NodeId,
+        start: u64,
+        end: u64,
+    ) -> Result<Arc<ComputedView>, EvaluationError> {
+        let count = self.temporal_frame_count(target)?;
+        if start > end || end > count {
+            return Err(EvaluationError::Invalid("invalid frame range".into()));
+        }
+        let key = (target.clone(), start, end);
+        if let Some(result) = self.range_cache.get(&key) {
+            return Ok(Arc::clone(result));
+        }
+        let mut path = Vec::new();
+        let mut current = target;
+        loop {
+            let node = self
+                .graph
+                .get(current)
+                .ok_or_else(|| EvaluationError::Invalid(format!("missing node {current}")))?;
+            path.push(node.clone());
+            if matches!(node.operation, Transformation::Source { .. }) {
+                break;
+            }
+            current = node
+                .inputs
+                .first()
+                .ok_or_else(|| EvaluationError::Invalid(format!("missing input for {current}")))?;
+        }
+        path.reverse();
+        // Captured members must resolve across the complete input, not just this range.
+        let needs_full = path.iter().filter(|node| node.enabled).any(|node| {
+            let selection_id = match &node.operation {
+                Transformation::Transpose { selection_id, .. }
+                | Transformation::Gain { selection_id, .. }
+                | Transformation::Quantize { selection_id, .. } => selection_id.as_ref(),
+                Transformation::Filter { selection_id, .. }
+                | Transformation::SetFrequency { selection_id, .. }
+                | Transformation::SetAmplitude { selection_id, .. } => Some(selection_id),
+                _ => None,
+            };
+            selection_id
+                .and_then(|id| self.selections.iter().find(|selection| &selection.id == id))
+                .is_some_and(|selection| {
+                    matches!(selection.definition, SelectionDefinition::Captured { .. })
+                })
+        });
+        if needs_full {
+            let full = self.evaluate(target)?;
+            let result = Arc::new(ComputedView {
+                kind: full.kind,
+                frames: full
+                    .frames
+                    .iter()
+                    .filter(|frame| frame.frame_index >= start && frame.frame_index < end)
+                    .cloned()
+                    .collect(),
+            });
+            self.range_cache.insert(key, Arc::clone(&result));
+            return Ok(result);
+        }
+        for node in path {
+            let node_key = (node.id.clone(), start, end);
+            if self.range_cache.contains_key(&node_key) {
+                continue;
+            }
+            let result = match &node.operation {
+                Transformation::Source { analysis_id, .. } => {
+                    let store = self.analyses.get_mut(analysis_id).ok_or_else(|| {
+                        EvaluationError::Invalid(format!("missing analysis store {analysis_id}"))
+                    })?;
+                    let result = (|| {
+                        let mut frames = Vec::new();
+                        let mut ids = BTreeSet::new();
+                        for index in 0..store.metadata().chunks.len() {
+                            let descriptor = &store.metadata().chunks[index];
+                            if descriptor.first_frame >= end
+                                || descriptor.first_frame + descriptor.frame_count <= start
+                            {
+                                continue;
+                            }
+                            let chunk = store.chunk(index)?;
+                            for frame in chunk.iter().filter(|frame| {
+                                frame.frame_index >= start && frame.frame_index < end
+                            }) {
+                                if frames.last().is_some_and(|previous: &ComputedFrame| {
+                                    previous.timestamp_seconds > frame.timestamp_seconds
+                                }) || frame
+                                    .observations
+                                    .iter()
+                                    .any(|observation| !ids.insert(observation.id.clone()))
+                                {
+                                    return Err(EvaluationError::Invalid(
+                                        "invalid ordering or duplicate observations in scoped analysis"
+                                            .into(),
+                                    ));
+                                }
+                                frames.push(ComputedFrame {
+                                    frame_index: frame.frame_index,
+                                    timestamp_seconds: frame.timestamp_seconds,
+                                    observations: frame
+                                        .observations
+                                        .iter()
+                                        .cloned()
+                                        .map(|observation| ComputedObservation {
+                                            analysis_id: analysis_id.clone(),
+                                            observation,
+                                        })
+                                        .collect(),
+                                });
+                            }
+                            store.clear_cache();
+                        }
+                        Ok(frames)
+                    })();
+                    store.clear_cache();
+                    ComputedView {
+                        kind: MaterialKind::Temporal,
+                        frames: result?,
+                    }
+                }
+                _ => {
+                    let input_id = node
+                        .inputs
+                        .first()
+                        .ok_or_else(|| EvaluationError::Invalid("missing input".into()))?;
+                    let input = self
+                        .range_cache
+                        .get(&(input_id.clone(), start, end))
+                        .ok_or_else(|| EvaluationError::Invalid("missing scoped input".into()))?;
+                    if node.enabled {
+                        self.apply(input_id, input, &node.operation)?
+                    } else {
+                        (**input).clone()
+                    }
+                }
+            };
+            self.range_cache.insert(node_key, Arc::new(result));
+        }
+        self.range_cache
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| EvaluationError::Invalid("missing scoped result".into()))
     }
 
     fn apply(

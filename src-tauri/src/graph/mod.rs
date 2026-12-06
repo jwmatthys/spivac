@@ -126,6 +126,7 @@ impl TransformationGraph {
                 }
                 Transformation::Freeze {
                     requested_seconds,
+                    resolved_frame_index,
                     resolved_seconds,
                     ..
                 } => {
@@ -134,6 +135,7 @@ impl TransformationGraph {
                         || !node.enabled
                         || !nonnegative(*requested_seconds)
                         || !nonnegative(*resolved_seconds)
+                        || !valid_integer(*resolved_frame_index)
                     {
                         return Err(invalid("invalid freeze input, output, or time"));
                     }

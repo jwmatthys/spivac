@@ -46,12 +46,6 @@ fn unique<T: Ord>(values: impl IntoIterator<Item = T>, name: &str) -> Result<(),
     Ok(())
 }
 
-const MAX_INTEGER: u64 = 9_007_199_254_740_991;
-
-fn valid_integer(value: u64) -> bool {
-    value <= MAX_INTEGER
-}
-
 fn valid_sha256(value: &str) -> bool {
     value.len() == 64
         && value
@@ -749,10 +743,94 @@ pub(crate) mod tests {
         (session, assets)
     }
 
+    pub(crate) fn two_chunks() -> (Session, BTreeMap<String, Vec<u8>>) {
+        let (mut session, mut assets) = example();
+        let first = &session.analyses[0].chunks[0];
+        let mut frame: AnalysisFrame = parse_unique_json(&assets[&first.path]).expect("frame");
+        frame.frame_index = 1;
+        frame.sample_index = 48_000;
+        frame.timestamp_seconds = 1.0;
+        frame.observations[0].id = ObservationId::new("obs2").expect("ID");
+        let mut bytes = serde_json::to_vec(&frame).expect("frame JSON");
+        bytes.push(b'\n');
+        let path = "analyses/an1/chunk-1.jsonl".to_string();
+        session.analyses[0].chunks.push(ChunkDescriptor {
+            path: path.clone(),
+            first_frame: 1,
+            frame_count: 1,
+            byte_length: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            extensions: Extensions::new(),
+        });
+        session.analyses[0].frame_count = 2;
+        assets.insert(path, bytes);
+        (session, assets)
+    }
+
     #[test]
     fn documented_manifest_is_valid() {
         let (session, _) = example();
         session.validate().expect("validate format example");
+    }
+
+    #[test]
+    fn multi_chunk_analysis_round_trips_and_tracks_span_chunks() {
+        let (session, assets) = two_chunks();
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("multi.spivac");
+        save(&path, &session, &assets).expect("save");
+        let loaded = LoadedSession::open(path).expect("load");
+        assert_eq!(loaded.session, session);
+        let mut store = loaded
+            .analysis_store(&session.analyses[0].id)
+            .expect("store");
+        assert_eq!(store.frame(1).expect("second frame").timestamp_seconds, 1.0);
+        assert_eq!(
+            store
+                .track(&TrackId::new("track1").expect("track"))
+                .expect("track")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn missing_required_chunk_is_an_error() {
+        let (session, mut assets) = two_chunks();
+        assets.remove("analyses/an1/chunk-1.jsonl");
+        let directory = tempfile::tempdir().expect("directory");
+        assert!(save(directory.path().join("missing.spivac"), &session, &assets).is_err());
+    }
+
+    #[test]
+    fn rejects_frame_sample_index_above_json_exact_integer_limit() {
+        let (mut session, mut assets) = example();
+        let path = session.analyses[0].chunks[0].path.clone();
+        let mut frame: AnalysisFrame = parse_unique_json(&assets[&path]).expect("frame");
+        frame.sample_index = 9_007_199_254_740_992;
+        let mut bytes = serde_json::to_vec(&frame).expect("JSON");
+        bytes.push(b'\n');
+        let chunk = &mut session.analyses[0].chunks[0];
+        chunk.byte_length = bytes.len() as u64;
+        chunk.sha256 = format!("{:x}", Sha256::digest(&bytes));
+        assets.insert(path, bytes);
+        let directory = tempfile::tempdir().expect("directory");
+        assert!(save(directory.path().join("invalid.spivac"), &session, &assets).is_err());
+    }
+
+    #[test]
+    fn rejects_freeze_index_above_json_exact_integer_limit() {
+        let (mut session, _) = example();
+        if let Transformation::Freeze {
+            resolved_frame_index,
+            ..
+        } = &mut session.nodes[1].operation
+        {
+            *resolved_frame_index = 9_007_199_254_740_992;
+        } else {
+            panic!("expected freeze");
+        }
+        assert!(session.validate().is_err());
     }
 
     #[test]
@@ -763,9 +841,31 @@ pub(crate) mod tests {
     #[test]
     fn required_nullable_fields_cannot_be_omitted() {
         let (session, _) = example();
-        let mut value = serde_json::to_value(session).expect("serialize");
-        value.as_object_mut().expect("manifest").remove("playback");
-        assert!(parse_unique_json::<Session>(&serde_json::to_vec(&value).expect("JSON")).is_err());
+        let value = serde_json::to_value(session).expect("serialize");
+        for (parent, field) in [
+            ("", "playback"),
+            ("/analyses/0/timing", "source_offset_seconds"),
+            ("/nodes/2/params", "selection_id"),
+            ("/workspace_revisions/0", "active_branch_id"),
+            ("/workspace_revisions/0/comparison_slots", "A"),
+            ("/workspace_revisions/0/comparison_slots", "B"),
+            ("/playback", "source_id"),
+            ("/playback", "layer_id"),
+            ("/playback", "loop"),
+            ("/playback", "comparison_side"),
+        ] {
+            let mut mutated = value.clone();
+            mutated
+                .pointer_mut(parent)
+                .expect("object")
+                .as_object_mut()
+                .expect("map")
+                .remove(field);
+            assert!(
+                parse_unique_json::<Session>(&serde_json::to_vec(&mutated).expect("JSON")).is_err(),
+                "{parent}/{field}"
+            );
+        }
     }
 
     #[test]
