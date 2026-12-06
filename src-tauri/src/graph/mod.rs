@@ -1,0 +1,313 @@
+use crate::domain::*;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use thiserror::Error;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum GraphError {
+    #[error("duplicate graph node {0}")]
+    DuplicateNode(NodeId),
+    #[error("node {node} references missing input {input}")]
+    MissingInput { node: NodeId, input: NodeId },
+    #[error("node {node} references missing analysis {analysis}")]
+    MissingAnalysis { node: NodeId, analysis: AnalysisId },
+    #[error("node {node} references missing selection {selection}")]
+    MissingSelection {
+        node: NodeId,
+        selection: SelectionId,
+    },
+    #[error("invalid node {node}: {reason}")]
+    InvalidNode { node: NodeId, reason: String },
+    #[error("transformation graph contains a cycle")]
+    Cycle,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformationGraph {
+    nodes: BTreeMap<NodeId, TransformationNode>,
+}
+
+impl TransformationGraph {
+    pub fn new(nodes: &[TransformationNode]) -> Result<Self, GraphError> {
+        let mut by_id = BTreeMap::new();
+        for node in nodes {
+            if by_id.insert(node.id.clone(), node.clone()).is_some() {
+                return Err(GraphError::DuplicateNode(node.id.clone()));
+            }
+        }
+        let graph = Self { nodes: by_id };
+        graph.topological_order()?;
+        Ok(graph)
+    }
+
+    pub fn get(&self, id: &NodeId) -> Option<&TransformationNode> {
+        self.nodes.get(id)
+    }
+
+    pub fn topological_order(&self) -> Result<Vec<NodeId>, GraphError> {
+        let mut indegree = BTreeMap::new();
+        let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        for node in self.nodes.values() {
+            indegree.insert(node.id.clone(), node.inputs.len());
+            for input in &node.inputs {
+                if !self.nodes.contains_key(input) {
+                    return Err(GraphError::MissingInput {
+                        node: node.id.clone(),
+                        input: input.clone(),
+                    });
+                }
+                children
+                    .entry(input.clone())
+                    .or_default()
+                    .push(node.id.clone());
+            }
+        }
+        let mut ready: VecDeque<_> = indegree
+            .iter()
+            .filter(|(_, count)| **count == 0)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut order = Vec::with_capacity(self.nodes.len());
+        while let Some(id) = ready.pop_front() {
+            order.push(id.clone());
+            if let Some(dependents) = children.get(&id) {
+                for child in dependents {
+                    if let Some(count) = indegree.get_mut(child) {
+                        *count -= 1;
+                        if *count == 0 {
+                            ready.push_back(child.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if order.len() != self.nodes.len() {
+            return Err(GraphError::Cycle);
+        }
+        Ok(order)
+    }
+
+    pub fn validate(
+        &self,
+        analyses: &[Analysis],
+        selections: &[Selection],
+    ) -> Result<(), GraphError> {
+        let analysis_ids: BTreeSet<_> = analyses.iter().map(|a| &a.id).collect();
+        for id in self.topological_order()? {
+            let node = &self.nodes[&id];
+            let invalid = |reason: &str| GraphError::InvalidNode {
+                node: id.clone(),
+                reason: reason.into(),
+            };
+            if node.kind_version != 1 {
+                return Err(invalid("unsupported node version"));
+            }
+            let input_kind = match node.inputs.as_slice() {
+                [] => None,
+                [input] => Some(self.nodes[input].output_kind),
+                _ => return Err(invalid("expected at most one input")),
+            };
+            let selection = match &node.operation {
+                Transformation::Source { analysis_id, .. } => {
+                    if input_kind.is_some()
+                        || !node.enabled
+                        || node.output_kind != MaterialKind::Temporal
+                    {
+                        return Err(invalid(
+                            "source must be enabled, temporal, and have no input",
+                        ));
+                    }
+                    if !analysis_ids.contains(analysis_id) {
+                        return Err(GraphError::MissingAnalysis {
+                            node: id.clone(),
+                            analysis: analysis_id.clone(),
+                        });
+                    }
+                    None
+                }
+                Transformation::Freeze {
+                    requested_seconds,
+                    resolved_seconds,
+                    ..
+                } => {
+                    if input_kind != Some(MaterialKind::Temporal)
+                        || node.output_kind != MaterialKind::Static
+                        || !node.enabled
+                        || !nonnegative(*requested_seconds)
+                        || !nonnegative(*resolved_seconds)
+                    {
+                        return Err(invalid("invalid freeze input, output, or time"));
+                    }
+                    None
+                }
+                operation => {
+                    if input_kind != Some(node.output_kind) {
+                        return Err(invalid("transform input and output kinds must match"));
+                    }
+                    match operation {
+                        Transformation::Transpose {
+                            unit,
+                            amount,
+                            selection_id,
+                            ..
+                        } => {
+                            if !amount.is_finite()
+                                || (*unit == TransposeUnit::Ratio && *amount <= 0.0)
+                            {
+                                return Err(invalid("invalid transposition amount"));
+                            }
+                            selection_id.as_ref()
+                        }
+                        Transformation::Gain {
+                            multiplier,
+                            selection_id,
+                            ..
+                        } => {
+                            if !nonnegative(*multiplier) {
+                                return Err(invalid("invalid gain"));
+                            }
+                            selection_id.as_ref()
+                        }
+                        Transformation::Filter { selection_id, .. } => Some(selection_id),
+                        Transformation::Quantize {
+                            base_hz,
+                            period_ratio,
+                            degrees_cents,
+                            selection_id,
+                            ..
+                        } => {
+                            let period = 1200.0 * period_ratio.log2();
+                            if !positive(*base_hz)
+                                || !period_ratio.is_finite()
+                                || *period_ratio <= 1.0
+                                || degrees_cents.first() != Some(&0.0)
+                                || degrees_cents
+                                    .iter()
+                                    .any(|d| !nonnegative(*d) || *d >= period)
+                                || degrees_cents.windows(2).any(|pair| pair[0] >= pair[1])
+                            {
+                                return Err(invalid("invalid quantization scale"));
+                            }
+                            selection_id.as_ref()
+                        }
+                        Transformation::SetFrequency {
+                            frequency_hz,
+                            selection_id,
+                            ..
+                        } => {
+                            if !positive(*frequency_hz) {
+                                return Err(invalid("invalid frequency"));
+                            }
+                            Some(selection_id)
+                        }
+                        Transformation::SetAmplitude {
+                            amplitude,
+                            selection_id,
+                            ..
+                        } => {
+                            if !nonnegative(*amplitude) {
+                                return Err(invalid("invalid amplitude"));
+                            }
+                            Some(selection_id)
+                        }
+                        Transformation::Source { .. } | Transformation::Freeze { .. } => {
+                            return Err(invalid("unexpected structural operation"));
+                        }
+                    }
+                }
+            };
+            if let Some(selection) = selection {
+                let selection_data = selections
+                    .iter()
+                    .find(|candidate| &candidate.id == selection)
+                    .ok_or_else(|| GraphError::MissingSelection {
+                        node: id.clone(),
+                        selection: selection.clone(),
+                    })?;
+                let mut ancestor = node.inputs.first();
+                let mut found = false;
+                while let Some(ancestor_id) = ancestor {
+                    if ancestor_id == &selection_data.anchor_node_id {
+                        found = true;
+                        break;
+                    }
+                    ancestor = self
+                        .nodes
+                        .get(ancestor_id)
+                        .and_then(|parent| parent.inputs.first());
+                }
+                if !found {
+                    return Err(invalid("selection anchor is not an input ancestor"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn nonnegative(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+pub(crate) fn positive(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_cycle() {
+        let (mut session, _) = crate::session::tests::example();
+        session.nodes[0].inputs = vec![session.nodes[2].id.clone()];
+        assert_eq!(
+            TransformationGraph::new(&session.nodes).expect_err("cycle"),
+            GraphError::Cycle
+        );
+    }
+
+    #[test]
+    fn rejects_missing_input() {
+        let (mut session, _) = crate::session::tests::example();
+        session.nodes[1].inputs = vec![NodeId::new("missing").expect("ID")];
+        assert!(matches!(
+            TransformationGraph::new(&session.nodes),
+            Err(GraphError::MissingInput { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_ratio() {
+        let (mut session, _) = crate::session::tests::example();
+        session.nodes[2].operation = Transformation::Transpose {
+            unit: TransposeUnit::Ratio,
+            amount: 0.0,
+            selection_id: None,
+            extensions: Extensions::new(),
+        };
+        assert!(TransformationGraph::new(&session.nodes)
+            .expect("graph")
+            .validate(&session.analyses, &session.selections)
+            .is_err());
+    }
+
+    #[test]
+    fn rejects_selection_anchor_on_descendant() {
+        let (mut session, _) = crate::session::tests::example();
+        session.selections[0].anchor_node_id = session.nodes[2].id.clone();
+        assert!(TransformationGraph::new(&session.nodes)
+            .expect("graph")
+            .validate(&session.analyses, &session.selections)
+            .is_err());
+    }
+
+    #[test]
+    fn rejects_wrong_input_kind() {
+        let (mut session, _) = crate::session::tests::example();
+        session.nodes[1].output_kind = MaterialKind::Temporal;
+        assert!(TransformationGraph::new(&session.nodes)
+            .expect("graph")
+            .validate(&session.analyses, &session.selections)
+            .is_err());
+    }
+}

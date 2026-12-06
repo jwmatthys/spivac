@@ -1,0 +1,842 @@
+# SPIVAC Musical Operations: Compositional Capabilities
+
+## Overview
+
+This document defines **what SPIVAC does as a compositional instrument**, independent of how analysis is performed.
+
+Each operation specifies:
+1. **Musical Purpose** - Why a musician would want this
+2. **Data Requirements** - What analysis data must exist
+3. **Transformation Logic** - How the operation changes the data
+4. **UI/Interaction** - How the user invokes it
+5. **Domain Model Impact** - What structures this requires or reveals
+
+**Core Philosophy**: Analysis generates raw material. **Operations are the product.**
+
+**Phase 2 tracking decision**: Hungarian assignment and time-indexed partial
+trajectories are foundational compositional infrastructure. Tracks are
+inferred evidence from observations, not automatically musical objects or
+guaranteed voices. Musical objects and selections can use that evidence
+without depending on the analysis backend. See
+[the tracking contract](PHASE2_ARCHITECTURE_REVISION.md#tracking-contract).
+
+---
+
+## Foundational Operations
+
+### 1. Spectral Freeze
+
+**Musical Purpose**: Isolate a moment in time, examine it, transform it without time dependencies.
+
+**Data Requirements**:
+- Single SpectralFrame
+- Partial frequency, amplitude, phase
+
+**Transformation Logic**:
+```
+FrozenFrame {
+    original_frame: SpectralFrame,
+    partials: Vec<FrozenPartial>,  // Can be edited independently
+    operations: Vec<TransformOperation>,
+}
+
+FrozenPartial {
+    id: PartialId,
+    frequency_hz: f32,              // Editable
+    amplitude: f32,                 // Editable
+    phase_radians: Option<f32>,     // Editable
+    original_index: usize,          // Reference to source
+    source_track_id: Option<TrackId>, // Preserve trajectory provenance when available
+}
+```
+
+**User Interaction**:
+1. Load audio → analyze
+2. Scrub timeline, click "Freeze"
+3. Frozen frame appears in separate panel
+4. Can edit each partial's frequency/amplitude directly
+5. Changes are non-destructive (linked to original)
+
+**Domain Model Impact**:
+- Requires FrozenFrame type (snapshot with editing capability)
+- Frozen frames are persistent (saveable part of Session)
+- Frozen frame can spawn new Analysis objects (render frozen state)
+
+---
+
+### 2. Frequency Transposition
+
+**Musical Purpose**: Shift all partials up/down by fixed Hz or ratio.
+
+**Data Requirements**:
+- Analysis or FrozenFrame
+- Target transposition amount (Hz or ratio or semitones)
+
+**Transformation Logic**:
+```
+TransformOperation::Transpose {
+    amount: TranspositionAmount,
+    target_regions: Vec<RegionId>,  // Which partials to transpose
+}
+
+pub enum TranspositionAmount {
+    Hertz(f32),                     // Shift by fixed Hz
+    Ratio(f32),                     // Multiply frequencies
+    Semitones(f32),                 // Musical interval
+    Cents(f32),                     // Fine tuning
+}
+
+// Apply to Analysis:
+for frame in &analysis.frames {
+    for partial in &frame.partials {
+        partial.frequency_hz *= ratio;  // or += hertz, etc.
+    }
+}
+```
+
+**User Interaction**:
+1. Select region or partial group
+2. Enter transposition (dropdown: Hz / ratio / semitones / cents)
+3. Enter amount
+4. Preview plays transposed audio
+5. Apply creates new Transformation
+
+**Domain Model Impact**:
+- Transformation.amount field should support multiple units
+- Requires inverse operation for undo/redo
+- Needs region selection (which partials to transpose)
+
+---
+
+### 3. Harmonic Stretching / Compression
+
+**Musical Purpose**: Expand or compress the harmonic series (stretch/squeeze overtones).
+
+**Data Requirements**:
+- Partial observations; tracking supports consistent edits over time
+- Fundamental frequency detection (or user specification)
+- Stretch/compression ratio
+
+**Transformation Logic**:
+```
+TransformOperation::HarmonicStretch {
+    fundamental_hz: f32,           // F0 reference
+    ratio: f32,                    // 1.0 = no change
+                                   // 1.5 = stretch 50%
+                                   // 0.5 = compress 50%
+}
+
+// Algorithm:
+for frame in &analysis.frames {
+    for partial in &frame.partials {
+        harmonic_number = partial.frequency_hz / fundamental_hz;
+        stretched_harmonic = 1.0 + (harmonic_number - 1.0) * ratio;
+        partial.frequency_hz = fundamental_hz * stretched_harmonic;
+    }
+}
+```
+
+**User Interaction**:
+1. Detector finds F0 (or user enters manually)
+2. Slider for stretch ratio (0.5 to 2.0)
+3. Preview plays stretched spectrum
+4. Apply to region
+
+**Domain Model Impact**:
+- Tracking supports consistent time-spanning edits; harmonic numbers can also
+  be estimated from individual frequencies and an F0 reference
+- Requires F0 detection (or user input field)
+- Transformation needs to store both original and stretched version
+
+**Musical Example**:
+- Harmonic stretching on trombone = more "horn-like"
+- Compression on voice = more "whisper-like"
+
+---
+
+### 4. Partial Filtering (Selective Removal)
+
+**Musical Purpose**: Remove specific partials or partial ranges to thin/change tone.
+
+**Data Requirements**:
+- Analysis
+- Filter criteria (frequency range, amplitude threshold, indices, pattern)
+
+**Transformation Logic**:
+```
+TransformOperation::FilterPartials {
+    criteria: FilterCriteria,
+}
+
+pub enum FilterCriteria {
+    FrequencyRange { min_hz: f32, max_hz: f32 },
+    AmplitudeThreshold { min: f32 },
+    PartialIndices { indices: Vec<usize> },
+    HarmonicNumbers { keep: Vec<usize> },  // Keep only harmonics 1, 3, 5
+    Pattern { pattern: String },            // Regex? Or predefined patterns
+}
+
+// Apply:
+for frame in &analysis.frames {
+    frame.partials.retain(|p| {
+        match criteria {
+            FrequencyRange { min_hz, max_hz } => {
+                p.frequency_hz >= min_hz && p.frequency_hz <= max_hz
+            }
+            HarmonicNumbers { keep } => {
+                harmonic_number = (p.frequency_hz / f0).round() as usize;
+                keep.contains(&harmonic_number)
+            }
+            // ...
+        }
+    });
+}
+```
+
+**User Interaction**:
+1. Visualize all partials
+2. Select filtering strategy (preset or custom range)
+3. Preview plays filtered spectrum
+4. Apply
+
+**Domain Model Impact**:
+- FilterCriteria enum supports multiple selection methods
+- Needs harmonic number calculation
+- Filtered Analysis is new object (non-destructive)
+
+**Musical Examples**:
+- Keep only odd harmonics = square-wave-like
+- Remove everything above 500 Hz = hollow, filtered
+- Keep harmonics 1,2,3,5,7 = bell-like
+
+---
+
+### 5. Probabilistic Partial Selection
+
+**Musical Purpose**: Randomly select subset of partials for variety, stochastic composition.
+
+**Data Requirements**:
+- Analysis
+- Selection probability or count
+
+**Transformation Logic**:
+```
+TransformOperation::RandomSubset {
+    keep_count: usize,  // Keep top N by amplitude
+    probability: f32,   // Or: keep each partial with P probability
+}
+
+// Apply:
+let mut rng = Rng::new();
+for frame in &analysis.frames {
+    if keep_count {
+        frame.partials.sort_by_key(|p| OrderedFloat(p.amplitude));
+        frame.partials.truncate(keep_count);
+    } else {
+        frame.partials.retain(|_| rng.gen_bool(probability as f64));
+    }
+}
+```
+
+**User Interaction**:
+1. Load analysis
+2. Set either: "keep top N" or "keep with probability P%"
+3. Click "Randomize" button (each click generates new random subset)
+4. Apply to create variation
+5. Create multiple versions with same probability (for ensemble effect)
+
+**Domain Model Impact**:
+- RandomSubset operation needs seeding for reproducibility
+- May generate multiple outputs (batch randomization)
+
+---
+
+### 6. Scale Quantization
+
+**Musical Purpose**: Map partials to nearest notes in a specified scale/tuning.
+
+**Data Requirements**:
+- Analysis
+- Scale definition (note frequencies or intervals)
+- Tolerance (how far to snap)
+
+**Transformation Logic**:
+```
+TransformOperation::QuantizeToScale {
+    scale: Scale,
+    tolerance_cents: f32,
+    reference_frequency: f32,  // A4 = 440, etc.
+}
+
+pub struct Scale {
+    name: String,
+    intervals: Vec<f32>,  // Cents from root
+}
+
+// Apply:
+for frame in &analysis.frames {
+    for partial in &frame.partials {
+        midi_value = freq_to_midi(partial.frequency_hz);
+        nearest_midi = find_nearest_scale_degree(midi_value, scale);
+        
+        midi_cents_diff = (nearest_midi - midi_value) * 100.0;
+        if midi_cents_diff.abs() <= tolerance_cents {
+            partial.frequency_hz = midi_to_freq(nearest_midi, reference_frequency);
+        }
+    }
+}
+```
+
+**User Interaction**:
+1. Load analysis
+2. Choose scale (dropdown: major, minor, pentatonic, 12-TET, Pythagorean, just intonation, custom)
+3. Set tolerance (how far partials can drift before snapping)
+4. Preview plays quantized version
+5. Apply
+
+**Domain Model Impact**:
+- Scale type becomes a reusable value object
+- Needs pitch representation supporting multiple tuning systems
+- Transformation stores scale parameters
+
+**Musical Examples**:
+- Quantize to major scale = tonal, singable
+- Quantize to pentatonic = more forgiving
+- Quantize to just intonation = complex but pure
+
+---
+
+### 7. Temperament Mapping
+
+**Musical Purpose**: Reinterpret partials in different tuning systems (12-TET → just intonation, etc.).
+
+**Data Requirements**:
+- Analysis
+- Target temperament
+- Fundamental/reference frequency
+
+**Transformation Logic**:
+```
+TransformOperation::RemapTemperament {
+    source_temperament: Temperament,
+    target_temperament: Temperament,
+    fundamental_hz: f32,
+}
+
+pub enum Temperament {
+    Equal12TET,
+    PythagoreanComma,
+    JustIntonation,
+    MeantoneTemperament,
+    Custom(Vec<f32>),  // Cents
+}
+
+// Algorithm:
+for frame in &analysis.frames {
+    for partial in &frame.partials {
+        midi_value = freq_to_midi_in_temperament(partial.frequency_hz, source);
+        new_frequency = midi_to_freq_in_temperament(midi_value, target, fundamental_hz);
+        partial.frequency_hz = new_frequency;
+    }
+}
+```
+
+**User Interaction**:
+1. Load analysis
+2. Choose source temperament (what analysis assumes)
+3. Choose target temperament
+4. Enter fundamental frequency
+5. Preview plays remapped version
+6. Apply
+
+**Domain Model Impact**:
+- Requires Temperament enum
+- Pitch representation must be temperament-aware
+- Need conversion functions between temperament systems
+
+---
+
+### 8. Harmonic Re-voicing
+
+**Musical Purpose**: Map partials to different harmonic series (change timbral character).
+
+**Data Requirements**:
+- Analysis
+- Target harmonic series definition
+- Mapping strategy (keep count, keep pattern, by amplitude)
+
+**Transformation Logic**:
+```
+TransformOperation::ReVoice {
+    target_harmonic_series: Vec<f32>,  // Relative to fundamental
+    mapping: VoiceMapping,
+}
+
+pub enum VoiceMapping {
+    KeepIndices,        // 1st partial → 1st harmonic, etc.
+    ByAmplitude,        // Strongest → 1st harmonic, etc.
+    ByFrequency,        // Closest frequency match
+}
+
+// Algorithm (ByAmplitude):
+let mut partials = frame.partials.clone();
+partials.sort_by_key(|p| OrderedFloat(-p.amplitude));
+
+for (i, partial) in partials.iter_mut().enumerate() {
+    if i < target_harmonic_series.len() {
+        harmonic_ratio = target_harmonic_series[i];
+        partial.frequency_hz = fundamental_hz * harmonic_ratio;
+    }
+}
+```
+
+**User Interaction**:
+1. Load analysis
+2. Choose target timbre from presets (bell, clarinet, saxophone, etc.)
+   or define custom harmonic series
+3. Choose mapping strategy
+4. Preview plays re-voiced spectrum
+5. Apply
+
+**Domain Model Impact**:
+- Requires Timbre or HarmonicSeries type
+- Needs harmonic series database
+- Transformation stores both source and target series
+
+**Musical Examples**:
+- Voice → bell harmonics = ethereal
+- Voice → bell → clarinet = timbral journey
+
+---
+
+### 9. Spectral Region Extraction
+
+**Musical Purpose**: Extract a contiguous region (time + frequency) as new independent Analysis object.
+
+**Data Requirements**:
+- Analysis
+- Time range (start_seconds, end_seconds)
+- Frequency range (min_hz, max_hz)
+- Optional: smoothing at boundaries
+
+**Transformation Logic**:
+```
+TransformOperation::ExtractRegion {
+    time_start_seconds: f32,
+    time_end_seconds: f32,
+    freq_min_hz: f32,
+    freq_max_hz: f32,
+    smooth_edges: bool,
+}
+
+// Apply:
+let new_frames = analysis.frames
+    .iter()
+    .filter(|f| f.timestamp_seconds >= time_start && f.timestamp_seconds <= time_end)
+    .map(|f| {
+        let filtered_partials = f.partials
+            .iter()
+            .filter(|p| p.frequency_hz >= freq_min && p.frequency_hz <= freq_max)
+            .cloned()
+            .collect();
+        
+        SpectralFrame {
+            partials: filtered_partials,
+            ..f
+        }
+    })
+    .collect();
+
+// Result: new Analysis object
+```
+
+**User Interaction**:
+1. Load analysis
+2. Scrub to find region of interest
+3. Click "Extract Region"
+4. Define time range (via UI scrubber)
+5. Define frequency range (via UI spectrum display)
+6. Click "Extract" → creates new Analysis
+7. New Analysis can be transformed independently
+
+**Domain Model Impact**:
+- Extracted region is standalone Analysis
+- May have different time/frequency range than original
+- Enables hierarchical composition (extract from extract)
+
+---
+
+### 10. Spectral Morphing
+
+**Musical Purpose**: Smoothly interpolate between two spectral states over time.
+
+**Data Requirements**:
+- Analysis1 (source)
+- Analysis2 (target)
+- Interpolation method (frequency, amplitude, both)
+- Time curve (linear, exponential, spline)
+
+**Transformation Logic**:
+```
+TransformOperation::Morph {
+    source_analysis: AnalysisId,
+    target_analysis: AnalysisId,
+    duration_seconds: f32,
+    morph_type: MorphType,
+    curve: EasingCurve,
+}
+
+pub enum MorphType {
+    Frequency,       // Morph frequencies only
+    Amplitude,       // Morph amplitudes only
+    Both,            // Morph both
+}
+
+pub enum EasingCurve {
+    Linear,
+    EaseInQuad,
+    EaseOutQuad,
+    EaseInOutCubic,
+    Custom(Vec<f32>),
+}
+
+// Algorithm:
+// 1. Align frames from source and target
+// 2. For each frame t in [0, duration]:
+//    - alpha = t / duration
+//    - ease alpha through curve
+//    - interpolate frequencies/amplitudes
+//    - create intermediate frame
+```
+
+**User Interaction**:
+1. Load two analyses (or use same analysis at different freeze points)
+2. Choose morph parameters (frequency, amplitude, or both)
+3. Set duration (e.g., 3 seconds)
+4. Choose easing curve
+5. Preview plays morphed transition
+6. Apply to create new Analysis spanning both states
+
+**Domain Model Impact**:
+- Morphing Analysis references two source Analyses
+- Morphed frame is computed on-demand or cached
+- Requires temporal alignment (dynamic time warping)
+
+**Musical Example**:
+- Morph from voice → bell = timbral transformation
+- Morph from chord1 → chord2 = harmonic journey
+
+---
+
+### 11. Partial Trajectory Manipulation
+
+**Musical Purpose**: Reshape how individual partial tracks evolve over time (vibrato, glissando, fade).
+
+**Data Requirements**:
+- Analysis with partial tracking
+- Partial track ID
+- Trajectory operations
+
+**Transformation Logic**:
+```
+TransformOperation::EditTrajectory {
+    track_id: TrackId,
+    operations: Vec<TrajectoryEdit>,
+}
+
+pub enum TrajectoryEdit {
+    AddVibrato {
+        rate_hz: f32,
+        depth_cents: f32,
+        start_time: f32,
+        end_time: f32,
+    },
+    Glissando {
+        start_time: f32,
+        end_time: f32,
+        end_frequency: f32,
+    },
+    Fade {
+        start_time: f32,
+        end_time: f32,
+        amplitude_curve: Vec<f32>,
+    },
+    Freeze {
+        time: f32,
+        duration: f32,
+        frequency_hz: f32,
+    },
+}
+
+// Apply to track:
+for edit in operations {
+    match edit {
+        AddVibrato { rate, depth, ... } => {
+            for frame in track.frames_in_range(start_time, end_time) {
+                vibrato_offset = depth * sin(2π * rate * frame.timestamp);
+                frame.frequency += vibrato_offset;
+            }
+        }
+        // ...
+    }
+}
+```
+
+**User Interaction**:
+1. Visualize partial tracks over time (vertical lines connecting frames)
+2. Select a track (by clicking)
+3. Choose trajectory edit (vibrato, glissando, fade)
+4. Define parameters
+5. Preview shows edited track
+6. Apply
+
+**Domain Model Impact**:
+- Partial tracking becomes essential (need track IDs)
+- TrajectoryEdit enum supports multiple gestures
+- Transformation modifies temporal behavior
+
+**Musical Examples**:
+- Add vibrato to sustain = expression
+- Glissando between notes = legato
+- Fade out tail = control decay
+
+---
+
+### 12. Freeze States
+
+**Musical Purpose**: Create snapshots at multiple time points, then compose from frozen states.
+
+**Data Requirements**:
+- Analysis
+- Time points for freezing
+
+**Transformation Logic**:
+```
+pub struct FreezeState {
+    id: FreezeStateId,
+    analysis_id: AnalysisId,
+    timestamp_seconds: f32,
+    frame: SpectralFrame,
+    metadata: Map<String, String>,
+}
+
+// In Session:
+pub struct Session {
+    // ...
+    freeze_states: Vec<FreezeState>,
+    // Can compose from multiple frozen frames
+}
+
+// New operation:
+TransformOperation::ComposeFromFreezes {
+    freeze_states: Vec<FreezeStateId>,
+    duration_per_state: f32,
+    transitions: Vec<TransitionMethod>,
+}
+```
+
+**User Interaction**:
+1. Load analysis
+2. Scrub to interesting moment, click "Freeze"
+3. Repeat for multiple moments
+4. Create composition by sequencing frozen states
+5. Add transitions (spectral morphing between states)
+6. Render combined composition
+
+**Domain Model Impact**:
+- FreezeState is first-class object in Session
+- Frozen states can be reused in multiple compositions
+- Enables compositional workflows (collect moments, compose later)
+
+---
+
+### 13. Generative Spectral Processes
+
+**Musical Purpose**: Use analysis as seed for algorithmic variation and generation.
+
+**Data Requirements**:
+- Analysis
+- Generation parameters (seed, rules, density)
+
+**Transformation Logic**:
+```
+TransformOperation::Generate {
+    seed_analysis: AnalysisId,
+    generator: GenerativeAlgorithm,
+    parameters: Map<String, f32>,
+}
+
+pub enum GenerativeAlgorithm {
+    RandomWalk {
+        step_size_cents: f32,
+        probability_new_partial: f32,
+    },
+    HarmonicExpansion {
+        num_additional_harmonics: usize,
+        amplitude_falloff: f32,
+    },
+    SpectrumEvolution {
+        rule: String,  // Cellular automaton? L-system?
+        iterations: usize,
+    },
+}
+
+// RandomWalk example:
+for frame in result.frames {
+    for partial in &frame.partials {
+        step = rng.gaussian(0.0, step_size_cents);
+        new_freq = partial.frequency_hz * 2^(step / 1200.0);
+        
+        if rng.gen_bool(probability_new_partial) {
+            new_partial = create_new_partial(...);
+            frame.partials.push(new_partial);
+        }
+    }
+}
+```
+
+**User Interaction**:
+1. Load analysis
+2. Choose generator (RandomWalk, HarmonicExpansion, etc.)
+3. Set parameters
+4. Click "Generate" to create new variation
+5. Click "Generate" again for different variation (same seed)
+6. Apply best version to composition
+
+**Domain Model Impact**:
+- Requires GenerativeAlgorithm enum
+- Generated Analysis links back to seed Analysis
+- Enables composition workflows (many variations → selection)
+
+---
+
+## Composite Operations
+
+These are built from simpler operations:
+
+### Harmonic Reduction
+= FilterPartials(KeepHarmonics=[1,2,3,5,7]) + Normalize
+
+### Timbral Bridge
+= ReVoice(target=timbre1) + Morph(to ReVoice(target=timbre2))
+
+### Spectral Percussion
+= RandomSubset(keep_count=5) + AddVibrato + Fade(0.5s)
+
+### Chord Voicing
+= ExtractRegion(freq=100-2000Hz) + QuantizeToScale(scale=major) + ReVoice(target=bell)
+
+---
+
+## Implementation Priorities
+
+### Must-Have (Phase 2)
+1. Spectral Freeze ← simplest, enables hands-on editing
+2. Frequency Transposition ← fundamental operation
+3. Partial Filtering ← immediate timbral control
+4. Scale Quantization ← musical alignment
+
+### Should-Have (Phase 4-5)
+5. Harmonic Stretching ← tracking supports time-spanning edits
+6. Partial Trajectory Manipulation ← gesture-based composition
+7. Spectral Region Extraction ← hierarchical composition
+8. Freeze States ← compositional building blocks
+
+### Nice-to-Have (Phase 6+)
+9. Probabilistic Selection ← variation/ensemble
+10. Harmonic Re-voicing ← timbre transformation
+11. Temperament Mapping ← advanced tuning
+12. Spectral Morphing ← complex interpolation
+13. Generative Processes ← algorithmic composition
+
+---
+
+## Domain Model Requirements (Revised)
+
+Based on these operations, the domain model must support:
+
+### Core Requirements
+✅ **Partial**: frequency_hz, amplitude, phase_radians, track_id
+✅ **SpectralFrame**: timestamp, partials, total_energy
+✅ **Analysis**: immutable, queryable, cacheable
+✅ **FrozenFrame**: editable snapshot with link to original
+✅ **Transformation**: operation + parameters + target regions
+
+### Must Add
+⚠️ **Region**: frequency range, time range, boolean operations
+✅ **TrackId**: link observations across frames within an analysis
+⚠️ **Scale**: scale type with interval definitions
+⚠️ **Temperament**: tuning system definition
+⚠️ **FreezeState**: persistent snapshot for compositional building
+
+### Should Add
+⚠️ **HarmonicSeries**: named timbre (bell, clarinet, voice, etc.)
+⚠️ **TrajectoryEdit**: vibrato, glissando, fade parameters
+⚠️ **GenerativeAlgorithm**: parameterized generation rules
+⚠️ **TransitionMethod**: morphing between states
+
+### Analysis-Dependent
+✅ **PartialTrack**: time-indexed observation trajectory (Phase 2 infrastructure)
+⚠️ **FundamentalFrequency**: F0 detection (for harmonics, re-voicing)
+⚠️ **HarmonicNumber**: calculated from frequency and F0
+
+---
+
+## Revised Architecture Philosophy
+
+```
+Audio File
+    ↓
+  Analysis (raw material)
+    ↓
+  Observations (frequency, amplitude, optional phase)
+    ↓
+  Tracked Partials (inferred identities and trajectories)
+    ↓
+  Musical Objects (Regions, FrozenFrames, collections)
+    ↓
+  Operations (Freeze, Transpose, Filter, etc.)
+    ↓
+  Transformations (composition state)
+    ↓
+  Output (render transformed spectrum)
+```
+
+NOT:
+
+```
+Audio File
+    ↓
+  FFT
+    ↓
+  Peak Detection
+    ↓
+  Tracking
+    ↓
+  Everything Else
+```
+
+---
+
+## Questions for Validation
+
+1. **Which operations are most essential for Phase 2?**
+   - Spectral Freeze + Transposition + Filtering seem like MVP
+
+2. **Are there other operations we're missing?**
+   - Harmonic subtraction? Frequency-dependent filtering?
+   - Partial group operations (keep only odd, only even)?
+
+3. **Should frozen frames be versioned?**
+   - Each edit creates new version?
+   - Or linear history?
+
+4. **How should rendering work?**
+   - Render frozen frame back to audio?
+   - Render sequence of frozen frames?
+   - Export as audio or SPEAR format?
+
+---
+
+Generated: January 2026
+SPIVAC Musical Operations: Compositional Capabilities
