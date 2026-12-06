@@ -54,11 +54,13 @@ cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
 cargo clippy --manifest-path src-tauri/Cargo.toml --no-default-features --all-targets -- -D warnings
 ```
 
-Local Linux results: **105 tests passed**, with one manual measurement test
-ignored by default: 3 domain, 45 session, 15 graph, 10 workspace,
-27 evaluation and 5 integration tests. Coverage percentage has not been
-measured. Cross-platform numerical equivalence and the complete session
-conformance matrix have not been independently verified.
+Local Linux results: **113 tests passed**, with three manual measurements
+ignored by default; both large measurements were run separately and passed.
+Strict core-only Clippy passes. The source-instrumented results and numeric
+comparison policy are in [COVERAGE_REPORT.md](COVERAGE_REPORT.md). The
+format audit and its gaps are in
+[FORMAT_CONFORMANCE_REPORT.md](FORMAT_CONFORMANCE_REPORT.md).
+Cross-platform numerical equivalence is not yet verified.
 
 The reader limits the manifest and each uncompressed analysis chunk to
 64 MiB and the archive to 100,000 entries. Save rejects an asset that
@@ -68,46 +70,43 @@ are rejected explicitly.
 
 ## Performance observation
 
-Run the small manual measurement with:
-
-```sh
-cargo test --manifest-path src-tauri/Cargo.toml --no-default-features \
-  measure_warm_and_uncached_frozen_evaluation -- --ignored --nocapture
-```
-
-On this Linux machine, in a debug build using the one-frame documented
-fixture, 500 warm evaluations took approximately 430 ms versus 1.19 s with
-a zero-byte cache; the warm run reported 500 hits and approximately 6.0 KiB
-of estimated cached entries. This is a small, single run, not a
-representative large-session benchmark or latency guarantee.
+The release-mode synthetic 10,000- and 100,000-frame fixtures passed.
+The 100,000-frame run saved in 4.27 s, reopened its manifest in 7.03 ms,
+and inspected one frame in 6.12 ms; peak test-process RSS was 176,628 KiB,
+including fixture creation. These are single Linux measurements, not
+steady-state memory or performance guarantees. Workload, cache statistics,
+limitations and reproduction steps are in
+[CACHE_VALIDATION_REPORT.md](CACHE_VALIDATION_REPORT.md).
 
 ## Remaining work and risks
 
-1. Complete independent format 1.0 conformance checks, especially URI/source
-   access and relink reporting, exhaustive extensions and required fields,
-   corrupt multi-chunk combinations, and resource exhaustion. Lazy loading
-   does not verify unread chunk contents at session open.
+1. Complete format 1.0 conformance: URI syntax and resolution, linked-source
+   access/identity and relink reporting, all extension variants, and
+   adversarial resource and container cases. Lazy loading does not verify
+   unread chunk contents or cross-chunk invariants at session open.
 2. The cache uses a linear LRU lookup and reserializes dependency paths on
    requests. It does not deduplicate concurrent in-flight jobs, cancel stale
    work, enforce worker backpressure or account for all allocations held by
    active callers. `AnalysisStore`'s public chunk cache is not independently
    budgeted. Large chunks, whole-view evaluation and long graph paths still
-   need representative profiling and stronger memory controls.
+   need broader profiling and stronger memory controls.
 3. Cached results assume that verified analysis assets remain immutable.
    Archive replacement or ordinary modification changes the cache key, but
    file metadata is not cryptographic proof: an in-place change preserving
    size and modification time can evade detection on a cache hit. Chunks are
    rehashed when loaded, not on every cached evaluation.
-4. Expand multi-layer, live-selection, large-manifest and multi-platform
-   integration tests. Establish and verify a floating-point compatibility
-   policy; bit-identical results across architectures are not guaranteed.
-   Coverage has not been measured.
-5. Cache-hit/miss and scoped workloads need release-build, realistic
-   large-analysis benchmarks. The current measurement only demonstrates
-   behavior on a tiny fixture.
+4. Expand multi-layer, live-selection and multi-platform integration tests.
+   The documented numerical policy is tested locally but has not been
+   verified across architectures; discrete boundary decisions need special
+   attention.
+5. The synthetic scale tests use a single project head for their alternating
+   branches and only frozen graph outputs. Larger distinct branch histories,
+   long paths, full-timeline operations, concurrency and real-world audio
+   data require additional testing.
 
 ## Recommended next phase
 
-Finish these core validation and scalability gaps before implementing the
-analysis engine. Hungarian tracking remains a future analysis capability;
-its tracks represent inferred continuity, not musical objects.
+Resolve the documented conformance and integrity gaps and verify supported
+platforms before proceeding to rustfft, WAV loading, peak detection and
+Hungarian tracking in that order. Tracks represent inferred continuity, not
+musical objects.

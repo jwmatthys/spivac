@@ -245,3 +245,65 @@ fn branch_checkout_undo_redo_and_reload_reuse_shared_results() {
     assert_eq!(*restored.evaluate(&alpha_node.id).unwrap(), *alpha_view);
     assert_eq!(*restored.evaluate(&beta_node.id).unwrap(), *beta_view);
 }
+
+#[test]
+fn numerical_golden_values_and_recomputation_follow_policy() {
+    let (directory, mut session) = fixture();
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let cases = [
+        (
+            "six_semitones",
+            TransposeUnit::Semitones,
+            6.0,
+            622.253_967_444_161_8,
+        ),
+        (
+            "seven_semitones",
+            TransposeUnit::Semitones,
+            7.0,
+            659.255_113_825_739_8,
+        ),
+        (
+            "one_semitone_cents",
+            TransposeUnit::Cents,
+            100.0,
+            466.163_761_518_089_9,
+        ),
+        ("ratio", TransposeUnit::Ratio, 2.0, 880.0),
+        ("offset", TransposeUnit::Hertz, 12.5, 452.5),
+    ];
+    for (name, unit, amount, _) in cases {
+        session.nodes.push(TransformationNode {
+            id: NodeId::new(name).unwrap(),
+            kind_version: 1,
+            inputs: vec![NodeId::new("node_freeze").unwrap()],
+            enabled: true,
+            output_kind: MaterialKind::Static,
+            operation: Transformation::Transpose {
+                unit,
+                amount,
+                selection_id: None,
+                extensions: Extensions::new(),
+            },
+            extensions: Extensions::new(),
+        });
+    }
+    let id = AnalysisId::new("an1").unwrap();
+    let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let mut evaluator = Evaluator::new(&session, stores).unwrap();
+    for (name, _, _, expected) in cases {
+        let target = NodeId::new(name).unwrap();
+        let original = evaluator.evaluate(&target).unwrap();
+        let observation = &original.frames[0].observations[0];
+        let actual = observation.observation.frequency_hz;
+        assert!(
+            actual.is_finite()
+                && (actual - expected).abs() <= 1e-12_f64.max(expected.abs() * 1e-10),
+            "{name}: {actual} vs {expected}"
+        );
+        assert_eq!(observation.observation.id.as_str(), "obs1");
+        evaluator.clear_cache().unwrap();
+        let recomputed = evaluator.evaluate(&target).unwrap();
+        assert_eq!(*original, *recomputed, "{name}");
+    }
+}
