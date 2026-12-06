@@ -733,30 +733,19 @@ pub fn save(
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/session_example.rs"]
+mod session_example;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
     pub(crate) fn example() -> (Session, BTreeMap<String, Vec<u8>>) {
         let document = include_str!("../../../docs/SESSION_FILE_FORMAT.md");
-        let mut blocks = document.split("```json\n").skip(1);
-        let chunk = blocks
-            .next()
-            .expect("chunk example")
-            .split("```")
-            .next()
-            .expect("chunk end");
-        let json = blocks
-            .next()
-            .expect("manifest example")
-            .split("```")
-            .next()
-            .expect("manifest end");
+        let (chunk, json) = session_example::documented_examples(document);
         let session = parse_unique_json(json.as_bytes()).expect("parse format example");
-        let assets = BTreeMap::from([(
-            "analyses/an1/chunk-0.jsonl".into(),
-            chunk.as_bytes().to_vec(),
-        )]);
+        let assets = BTreeMap::from([("analyses/an1/chunk-0.jsonl".into(), chunk.into_bytes())]);
         (session, assets)
     }
 

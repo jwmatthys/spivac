@@ -4,29 +4,34 @@ use spivac::session::{save, LoadedSession};
 use spivac::workspace::{commit, redo, undo};
 use std::collections::BTreeMap;
 
-fn fixture() -> (tempfile::TempDir, Session) {
-    let document = include_str!("../../docs/SESSION_FILE_FORMAT.md");
-    let mut blocks = document.split("```json\n").skip(1);
-    let chunk = blocks
-        .next()
-        .expect("chunk")
-        .split("```")
-        .next()
-        .expect("chunk end");
-    let manifest = blocks
-        .next()
-        .expect("manifest")
-        .split("```")
-        .next()
-        .expect("manifest end");
-    let session: Session = serde_json::from_str(manifest).expect("documented session");
-    let assets = BTreeMap::from([(
-        "analyses/an1/chunk-0.jsonl".into(),
-        chunk.as_bytes().to_vec(),
-    )]);
+#[path = "support/session_example.rs"]
+mod session_example;
+
+fn fixture_from_document(document: &str) -> (tempfile::TempDir, Session) {
+    let (chunk, manifest) = session_example::documented_examples(document);
+    let session: Session = serde_json::from_str(&manifest).expect("documented session");
+    let assets = BTreeMap::from([("analyses/an1/chunk-0.jsonl".into(), chunk.into_bytes())]);
     let directory = tempfile::tempdir().expect("directory");
     save(directory.path().join("input.spivac"), &session, &assets).expect("save");
     (directory, session)
+}
+
+fn fixture() -> (tempfile::TempDir, Session) {
+    fixture_from_document(include_str!("../../docs/SESSION_FILE_FORMAT.md"))
+}
+
+#[test]
+fn documented_crlf_fixture_preserves_chunk_checksum() {
+    let document = include_str!("../../docs/SESSION_FILE_FORMAT.md")
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+    let (directory, session) = fixture_from_document(&document);
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).expect("load");
+    assert_eq!(loaded.session, session);
+    let mut store = loaded
+        .analysis_store(&AnalysisId::new("an1").expect("analysis ID"))
+        .expect("store");
+    store.verify_all().expect("verify documented chunk");
 }
 
 fn evaluate_loaded(loaded: &LoadedSession, target: &str) -> f64 {

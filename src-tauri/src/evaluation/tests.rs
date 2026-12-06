@@ -1,27 +1,9 @@
 use super::*;
-use crate::session::{parse_unique_json, save, LoadedSession};
+use crate::session::{save, LoadedSession};
 use std::collections::BTreeMap;
 
 fn example() -> (tempfile::TempDir, Session) {
-    let document = include_str!("../../../docs/SESSION_FILE_FORMAT.md");
-    let mut blocks = document.split("```json\n").skip(1);
-    let chunk = blocks
-        .next()
-        .expect("chunk")
-        .split("```")
-        .next()
-        .expect("chunk end");
-    let json = blocks
-        .next()
-        .expect("manifest")
-        .split("```")
-        .next()
-        .expect("manifest end");
-    let session: Session = parse_unique_json(json.as_bytes()).expect("parse");
-    let assets = BTreeMap::from([(
-        "analyses/an1/chunk-0.jsonl".into(),
-        chunk.as_bytes().to_vec(),
-    )]);
+    let (session, assets) = crate::session::tests::example();
     let directory = tempfile::tempdir().expect("directory");
     save(directory.path().join("input.spivac"), &session, &assets).expect("save");
     (directory, session)
