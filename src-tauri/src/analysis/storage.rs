@@ -2,10 +2,9 @@ use crate::domain::{valid_integer, Analysis, AnalysisFrame, Observation, Observa
 use crate::session::{parse_unique_json, MAX_ANALYSIS_CHUNK_BYTES};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::{Cursor, Read, Seek};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use zip::ZipArchive;
 
@@ -29,18 +28,27 @@ pub enum AnalysisError {
 
 pub struct AnalysisStore {
     analysis: Arc<Analysis>,
-    archive_path: PathBuf,
+    archive: Arc<Vec<u8>>,
+    fingerprint: OnceLock<[u8; 32]>,
     loaded: HashMap<usize, Arc<[AnalysisFrame]>>,
-    loaded_identity: Option<Vec<u8>>,
 }
 
 impl AnalysisStore {
-    pub fn new(analysis: Arc<Analysis>, archive_path: impl Into<PathBuf>) -> Self {
+    /// Capture an archive snapshot; disk changes require a new snapshot.
+    pub fn new(
+        analysis: Arc<Analysis>,
+        archive_path: impl Into<PathBuf>,
+    ) -> Result<Self, AnalysisError> {
+        let archive = Arc::new(std::fs::read(archive_path.into())?);
+        Ok(Self::from_snapshot(analysis, archive))
+    }
+
+    pub(crate) fn from_snapshot(analysis: Arc<Analysis>, archive: Arc<Vec<u8>>) -> Self {
         Self {
             analysis,
-            archive_path: archive_path.into(),
+            archive,
+            fingerprint: OnceLock::new(),
             loaded: HashMap::new(),
-            loaded_identity: None,
         }
     }
 
@@ -48,63 +56,16 @@ impl AnalysisStore {
         &self.analysis
     }
 
-    pub(crate) fn cache_identity(&self) -> Result<Vec<u8>, AnalysisError> {
-        let path = self.archive_path.canonicalize()?;
-        let mut file = File::open(&path)?;
-        let metadata = file.metadata()?;
-        let mut digest = Sha256::new();
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            digest.update(&buffer[..count]);
-        }
-        let modified = metadata.modified()?;
-        let mut identity = path.as_os_str().as_encoded_bytes().to_vec();
-        identity.extend_from_slice(&metadata.len().to_le_bytes());
-        match modified.duration_since(std::time::UNIX_EPOCH) {
-            Ok(duration) => {
-                identity.push(0);
-                identity.extend_from_slice(&duration.as_secs().to_le_bytes());
-                identity.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
-            }
-            Err(error) => {
-                let duration = error.duration();
-                identity.push(1);
-                identity.extend_from_slice(&duration.as_secs().to_le_bytes());
-                identity.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
-            }
-        }
-        identity.extend_from_slice(&digest.finalize());
-        Ok(identity)
+    pub(crate) fn cache_identity(&self) -> &[u8; 32] {
+        self.fingerprint
+            .get_or_init(|| Sha256::digest(self.archive.as_slice()).into())
     }
 
     pub fn clear_cache(&mut self) {
         self.loaded.clear();
-        self.loaded_identity = None;
     }
 
     pub fn chunk(&mut self, index: usize) -> Result<Arc<[AnalysisFrame]>, AnalysisError> {
-        let identity = self.cache_identity()?;
-        let frames = self.chunk_with_identity(index, &identity)?;
-        if self.cache_identity()? != identity {
-            self.clear_cache();
-            return Err(AnalysisError::ArchiveChanged);
-        }
-        Ok(frames)
-    }
-
-    fn chunk_with_identity(
-        &mut self,
-        index: usize,
-        identity: &[u8],
-    ) -> Result<Arc<[AnalysisFrame]>, AnalysisError> {
-        if self.loaded_identity.as_deref() != Some(identity) {
-            self.loaded.clear();
-            self.loaded_identity = Some(identity.to_vec());
-        }
         if let Some(frames) = self.loaded.get(&index) {
             return Ok(Arc::clone(frames));
         }
@@ -116,7 +77,7 @@ impl AnalysisStore {
                     path: format!("chunk index {index}"),
                     reason: "chunk does not exist".into(),
                 })?;
-        let mut archive = ZipArchive::new(File::open(&self.archive_path)?)?;
+        let mut archive = ZipArchive::new(Cursor::new(self.archive.as_slice()))?;
         let bytes = read_verified_entry(
             &mut archive,
             &descriptor.path,
@@ -240,12 +201,11 @@ impl AnalysisStore {
     }
 
     pub fn verify_all(&mut self) -> Result<(), AnalysisError> {
-        let identity = self.cache_identity()?;
         let mut observations = BTreeSet::new();
         let mut previous_time = None;
         for index in 0..self.analysis.chunks.len() {
             let path = self.analysis.chunks[index].path.clone();
-            for frame in self.chunk_with_identity(index, &identity)?.iter() {
+            for frame in self.chunk(index)?.iter() {
                 if previous_time.is_some_and(|time| frame.timestamp_seconds < time) {
                     return Err(invalid(&path, "timestamps decrease across chunks"));
                 }
@@ -257,10 +217,6 @@ impl AnalysisStore {
                 }
             }
             self.loaded.remove(&index);
-        }
-        if self.cache_identity()? != identity {
-            self.clear_cache();
-            return Err(AnalysisError::ArchiveChanged);
         }
         Ok(())
     }
@@ -298,5 +254,27 @@ fn invalid(path: &str, reason: &str) -> AnalysisError {
     AnalysisError::InvalidChunk {
         path: path.into(),
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_fingerprint_is_retained_when_chunk_cache_is_cleared() {
+        let (session, _) = crate::session::tests::example();
+        let mut store = AnalysisStore::from_snapshot(
+            Arc::new(session.analyses[0].clone()),
+            Arc::new(b"archive snapshot".to_vec()),
+        );
+        assert!(store.fingerprint.get().is_none());
+        let first = store.cache_identity() as *const [u8; 32];
+        assert_eq!(
+            store.cache_identity().as_slice(),
+            Sha256::digest(b"archive snapshot").as_slice()
+        );
+        store.clear_cache();
+        assert_eq!(first, store.cache_identity() as *const [u8; 32]);
     }
 }

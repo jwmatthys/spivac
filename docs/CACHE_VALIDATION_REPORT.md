@@ -2,7 +2,8 @@
 
 ## Method and results
 
-One release-mode run per fixture on Linux x86_64, Intel Celeron G5900T
+**Historical baseline, before immutable snapshots:** one release-mode run per
+fixture on Linux x86_64, Intel Celeron G5900T
 (two reported CPUs), rustc 1.100.1 / LLVM 23.1.5. Fixtures contain eight
 observations and inferred track IDs per frame, 256-frame JSONL chunks, 128
 workspace snapshots, 32 sequential gain nodes and a transpose alternative.
@@ -43,12 +44,94 @@ evaluations. The new measurements are single runs, not controlled benchmark
 distributions. Hashing reads the entire **compressed archive**, potentially
 multiple times per evaluation, even for one-frame scopes and cache hits.
 Only needed analysis chunks are decoded, but raw I/O is no longer localized.
-CPU and I/O scale with archive size and repeated key checks; whole-timeline
-iteration can hash the archive once or more per chunk. This is a substantial
-scalability cost, especially for less-compressible or embedded audio assets.
-No optimization may restore metadata-only trust.
+At that baseline CPU and I/O scaled with archive size and repeated key checks.
+The current implementation and its tradeoffs are measured below.
 
-Reproduce with:
+## Historical archive-hash instrumentation
+
+Two instrumented, single-threaded release runs used the same 100,000-frame
+fixture and Linux x86_64 Celeron G5900T / rustc 1.100.1 environment described
+above. The archive was 3,743,991 bytes. Counters recorded completed
+`AnalysisStore::cache_identity` calls and bytes actually fed into SHA-256;
+timers recorded elapsed wall time both for the file-read-plus-hash loop and
+inside SHA-256 updates/finalization. These are not CPU-time measurements:
+scheduling and instrumentation overhead are included. Reads were warm in the
+OS file cache. The temporary instrumentation was removed after measurement.
+Uncompressed chunk-verification hashes and linked-source hashes are excluded.
+
+| Phase | Archive hashes | Bytes hashed | Total, runs 1 / 2 | Read + hash, runs 1 / 2 | SHA calls, runs 1 / 2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Session open | 0 | 0 | 7.29 / 8.16 ms | 0 | 0 |
+| Analysis-store creation | 0 | 0 | 0.090 / 0.074 ms | 0 | 0 |
+| Evaluator construction | 0 | 0 | 1.80 / 1.43 ms | 0 | 0 |
+| One-frame source-scope miss, one chunk | 7 | 26,207,937 | 145.73 / 162.72 ms | 139.51 / 153.81 ms | 133.75 / 140.70 ms |
+| Same scope, cache hit | 2 | 7,487,982 | 39.09 / 51.95 ms | 38.80 / 51.62 ms | 37.70 / 43.44 ms |
+| Neighboring one-frame scope, cache miss | 7 | 26,207,937 | 140.98 / 153.47 ms | 134.71 / 146.91 ms | 131.54 / 140.91 ms |
+| Freeze miss, three-frame input in one chunk | 13 | 48,671,883 | 257.28 / 270.28 ms | 250.03 / 262.37 ms | 244.29 / 254.73 ms |
+| Same freeze, cache hit | 3 | 11,231,973 | 58.36 / 62.11 ms | 57.88 / 61.56 ms | 56.55 / 59.29 ms |
+| Same one-frame scope, 20 cache hits | 40 | 149,759,640 | 773.61 / 826.93 ms | 768.07 / 820.39 ms | 751.10 / 786.75 ms |
+
+These are counts for this graph and request, not fixed counts for all
+operations. In the one-frame source miss, five hashes construct/check keys
+and two bracket the chunk read. The freeze miss includes its own key checks
+and the nested scoped miss. A scoped hit hashes twice: once for lookup and
+once before return. A whole-view/freeze hit hashes three times: initial
+request, cache lookup and final consistency check. More graph nodes, chunks,
+selection searches or freeze-neighbor requests can add hashes.
+
+At that baseline digests appeared in stored keys and the resident-chunk
+identity, but were **not memoized**: every `cache_identity` invocation reopened
+and hashed the full archive. Consequently repeated frame inspections,
+including cache hits, rehashed it. The instrumented one-frame miss spent 94.5–95.7% of
+elapsed time in the archive read-and-hash loop; SHA calls alone accounted
+for 86.5–91.8%. This strongly supports hashing as the dominant cause of the
+earlier 144.42 ms inspection, although that earlier run was not itself
+instrumented and exact attribution to that observation is not possible.
+These results do not justify weakening content validation or optimizing
+hashing without a separate correctness-preserving design.
+
+## Immutable-snapshot measurements
+
+The user selected in-memory snapshot semantics: opening captures the archive
+bytes, and each `AnalysisStore` lazily hashes that immutable snapshot once.
+All chunk reads and saved assets use those captured bytes. A later disk change
+does not affect an existing session; reload to observe it. This intentionally
+replaces the earlier tests' immediate-mutation-detection behavior.
+
+One instrumented release run on the same Linux machine and 3,743,991-byte
+fixture recorded the following. Timings are wall-clock observations, not
+guarantees. Instrumentation counted actual SHA-256 initializations on archive
+snapshots; uncompressed chunk hashes are separate. The counters were removed
+after the run.
+
+| Phase | Archive hashes | Bytes hashed | Total | Hash time |
+| --- | ---: | ---: | ---: | ---: |
+| Session open | 0 | 0 | 7.94 ms | 0 |
+| Store construction | 0 | 0 | 0.080 ms | 0 |
+| Evaluator construction | 0 | 0 | 2.84 ms | 0 |
+| First one-frame miss | 1 | 3,743,991 | 48.89 ms | 42.07 ms |
+| Same frame, hit | 0 | 0 | 0.261 ms | 0 |
+| Neighboring frame, miss | 0 | 0 | 7.35 ms | 0 |
+| Freeze miss after first frame | 0 | 0 | 9.28 ms | 0 |
+| Freeze hit | 0 | 0 | 0.431 ms | 0 |
+| 20 repeated frame hits | 0 | 0 | 5.90 ms | 0 |
+| Freeze miss in a fresh store | 1 | 3,743,991 | 33.89 ms | 27.35 ms |
+
+The first request still pays the full SHA-256 cost, but repeat requests do not
+rehash that store. Independently constructed stores each compute their own
+fingerprint. A separate uninstrumented 100,000-frame release run passed:
+open 6.91 ms, first frame 33.57 ms, subsequent freeze 6.34 ms, 40 repeated
+graph evaluations 14.94 ms, and peak process RSS 180,384 KiB. RSS includes
+fixture creation, uncompressed assets and saves; it is not incremental
+snapshot memory. The prior 176,548 KiB measurement is a separate single run.
+In-memory snapshots require memory proportional to the **entire compressed
+archive**, including embedded audio, for each loaded session. No snapshot
+size limit or aggregate memory budget is implemented; large or hostile
+archives can exhaust memory. Capturing while another process writes is not a
+transactional filesystem snapshot, though the captured bytes remain immutable.
+
+Reproduce the original large-session measurements (without the temporary
+hash instrumentation) with:
 
 ```sh
 cargo test --release --manifest-path src-tauri/Cargo.toml --no-default-features --test core_scale --no-run
@@ -67,25 +150,22 @@ cargo test --release --manifest-path src-tauri/Cargo.toml --no-default-features 
   compatible results can be shared across evaluators and branches. The LRU
   budget is an estimate, not a hard bound on actual process memory; callers
   may retain evicted results and the analysis store's chunk cache is separate.
-- Cache identity now includes SHA-256 over all archive bytes as well as the
-  canonical path, length and modification time. The old regression now passes
-  as a normal test: same-length, same-mtime corruption misses the cache and
-  returns an error. Separate tests cover a same-metadata replacement for a
-  scoped view, the resident chunk cache, and a valid manifest-only mutation.
-  An already-loaded `Session` remains an in-memory snapshot; reload it to
-  adopt changed manifest behavior. Unchanged branch and revision dependencies
-  still share entries; undo/redo reuse and save/reload equality are tested.
+- Cache identity includes SHA-256 of all captured archive bytes. Same-size,
+  same-mtime corruption leaves an existing snapshot unchanged; after reload,
+  a valid ZIP containing a corrupt chunk misses the old cache and fails chunk
+  verification. Tests also cover replacement, resident chunks, save from the
+  snapshot, manifest changes and same-size, same-mtime changes with otherwise
+  identical evaluation dependencies. Branch and revision reuse, undo/redo and
+  save/reload equality are tested.
 - Metadata alone cannot prove content identity, and a manifest or declared
   chunk digest alone cannot detect an unverified mutation of stored bytes.
   Full-archive hashing catches content changes including manifest changes,
   at the cost of conservative invalidation even for unrelated archive data.
-  Replacing a file with byte-identical content and the same path, size and
-  mtime can reuse the old result; the tested replacement changes content.
+  Byte-identical archive snapshots can reuse results, irrespective of path.
   Matching digests assume SHA-256 collision resistance; hashes provide
-  integrity comparisons, not source authentication. Reads and publication
-  are checked against fingerprints, but a mutable filesystem is not a
-  transactional snapshot: simultaneous adversarial rewrites or replacement
-  during an access are not comprehensively synchronized or tested.
+  integrity comparisons, not source authentication. No runtime detection of
+  changes after capture is provided; filesystem writes during capture are not
+  synchronized or comprehensively tested.
 - Replacing linked audio with different bytes is detected by explicit source
   inspection. Cached spectral results remain valid because they derive from
   the durable analysis, not the current audio file. Relinking changes source

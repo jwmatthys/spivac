@@ -120,7 +120,7 @@ impl<'a> Evaluator<'a> {
                 let store = self.analyses.get(analysis_id).ok_or_else(|| {
                     EvaluationError::Invalid(format!("missing analysis store {analysis_id}"))
                 })?;
-                let archive_identity = store.cache_identity()?;
+                let archive_identity = store.cache_identity();
                 let analysis = store.metadata();
                 let source = self
                     .session

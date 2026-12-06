@@ -6,7 +6,7 @@ use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -552,12 +552,15 @@ pub(crate) fn parse_unique_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, 
 pub struct LoadedSession {
     pub session: Session,
     path: PathBuf,
+    archive: Arc<Vec<u8>>,
 }
 
 impl LoadedSession {
+    /// Capture the entire archive in memory. Reload to observe later disk changes.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SessionError> {
         let path = path.as_ref();
-        let mut archive = ZipArchive::new(File::open(path)?)?;
+        let snapshot = Arc::new(std::fs::read(path)?);
+        let mut archive = ZipArchive::new(Cursor::new(snapshot.as_slice()))?;
         if archive.len() > MAX_ARCHIVE_ENTRIES {
             return Err(invalid(format!(
                 "archive exceeds {MAX_ARCHIVE_ENTRIES} entries"
@@ -605,9 +608,11 @@ impl LoadedSession {
                 return Err(invalid(format!("asset {asset} has wrong size")));
             }
         }
+        drop(archive);
         Ok(Self {
             session,
             path: path.to_path_buf(),
+            archive: snapshot,
         })
     }
 
@@ -621,15 +626,15 @@ impl LoadedSession {
             .iter()
             .find(|analysis| &analysis.id == id)
             .ok_or_else(|| invalid(format!("missing analysis {id}")))?;
-        Ok(crate::analysis::AnalysisStore::new(
+        Ok(crate::analysis::AnalysisStore::from_snapshot(
             Arc::new(analysis.clone()),
-            &self.path,
+            Arc::clone(&self.archive),
         ))
     }
 
     pub fn assets(&self) -> ArchiveAssets {
         ArchiveAssets {
-            path: self.path.clone(),
+            archive: Arc::clone(&self.archive),
         }
     }
 }
@@ -639,12 +644,12 @@ pub trait AssetSource {
 }
 
 pub struct ArchiveAssets {
-    path: PathBuf,
+    archive: Arc<Vec<u8>>,
 }
 
 impl AssetSource for ArchiveAssets {
     fn copy_asset(&self, name: &str, output: &mut dyn Write) -> Result<(), SessionError> {
-        let mut archive = ZipArchive::new(File::open(&self.path)?)?;
+        let mut archive = ZipArchive::new(Cursor::new(self.archive.as_slice()))?;
         let mut file = archive.by_name(name)?;
         std::io::copy(&mut file, output)?;
         Ok(())

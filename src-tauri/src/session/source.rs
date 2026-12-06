@@ -63,7 +63,7 @@ fn decode_path(value: &str) -> Result<String, SourceAccessError> {
             let decoded_byte = pair
                 .and_then(|pair| Some((hex(pair[0])? << 4) | hex(pair[1])?))
                 .ok_or_else(|| SourceAccessError::InvalidUri(value.into()))?;
-            if decoded_byte == b'/' || decoded_byte == b'\\' {
+            if decoded_byte == b'/' {
                 return Err(SourceAccessError::InvalidUri(value.into()));
             }
             decoded.push(decoded_byte);
@@ -78,7 +78,7 @@ fn decode_path(value: &str) -> Result<String, SourceAccessError> {
     }
     let decoded =
         String::from_utf8(decoded).map_err(|_| SourceAccessError::InvalidUri(value.into()))?;
-    if decoded.chars().any(|c| c.is_control() || c == '\\') {
+    if decoded.chars().any(char::is_control) {
         return Err(SourceAccessError::InvalidUri(value.into()));
     }
     Ok(decoded)
@@ -86,37 +86,55 @@ fn decode_path(value: &str) -> Result<String, SourceAccessError> {
 
 pub(super) fn validate_relative_uri(uri: &str) -> Result<String, SourceAccessError> {
     let decoded = decode_path(uri)?;
-    if decoded.is_empty() || decoded.starts_with('/') || decoded.contains(':') {
+    if decoded.is_empty()
+        || decoded.starts_with('/')
+        || uri
+            .split('/')
+            .next()
+            .is_some_and(|segment| segment.contains(':'))
+    {
         return Err(SourceAccessError::InvalidUri(uri.into()));
     }
     Ok(decoded)
 }
 
 pub(super) fn validate_absolute_uri(uri: &str) -> Result<String, SourceAccessError> {
-    let path = uri
-        .strip_prefix("file://")
+    let rest = uri
+        .get(7..)
+        .filter(|_| {
+            uri.get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        })
         .ok_or_else(|| SourceAccessError::InvalidUri(uri.into()))?;
+    let path = if rest.starts_with('/') {
+        rest
+    } else {
+        let (authority, _) = rest
+            .split_once('/')
+            .ok_or_else(|| SourceAccessError::InvalidUri(uri.into()))?;
+        if !authority.eq_ignore_ascii_case("localhost") {
+            return Err(SourceAccessError::InvalidUri(uri.into()));
+        }
+        &rest[authority.len()..]
+    };
     let decoded = decode_path(path)?;
-    if !decoded.starts_with('/') || decoded.starts_with("//") || decoded.len() == 1 {
+    if !decoded.starts_with('/') || decoded.starts_with("//") {
         return Err(SourceAccessError::InvalidUri(uri.into()));
-    }
-    if decoded.as_bytes().get(2) == Some(&b':') && decoded.as_bytes().get(3) != Some(&b'/') {
-        return Err(SourceAccessError::InvalidUri(uri.into()));
-    }
-    for (index, segment) in decoded[1..].split('/').enumerate() {
-        if segment == "." || segment == ".." {
-            return Err(SourceAccessError::InvalidUri(uri.into()));
-        }
-        if segment.contains(':')
-            && !(index == 0
-                && segment.len() == 2
-                && segment.as_bytes()[0].is_ascii_alphabetic()
-                && segment.as_bytes()[1] == b':')
-        {
-            return Err(SourceAccessError::InvalidUri(uri.into()));
-        }
     }
     Ok(decoded)
+}
+
+fn append_uri_segments(mut base: PathBuf, path: &str) -> PathBuf {
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                base.pop();
+            }
+            _ => base.push(segment),
+        }
+    }
+    base
 }
 
 fn linked_path(
@@ -132,29 +150,35 @@ fn linked_path(
             } else {
                 std::env::current_dir()?.join(parent)
             };
-            Ok(base.join(relative))
+            #[cfg(windows)]
+            if relative.contains([':', '\\']) {
+                return Err(SourceAccessError::UnsupportedPlatform(uri.clone()));
+            }
+            Ok(append_uri_segments(base, &relative))
         }
         SourceLocation::AbsoluteFile { uri, .. } => {
             let decoded = validate_absolute_uri(uri)?;
-            let is_drive = decoded.as_bytes().get(2) == Some(&b':');
             #[cfg(windows)]
             {
+                let is_drive = decoded.as_bytes().get(2) == Some(&b':');
                 if !is_drive
+                    || decoded.as_bytes().get(3) != Some(&b'/')
                     || !decoded
                         .as_bytes()
                         .get(1)
                         .is_some_and(u8::is_ascii_alphabetic)
+                    || decoded[3..].contains([':', '\\'])
                 {
                     return Err(SourceAccessError::UnsupportedPlatform(uri.clone()));
                 }
-                Ok(PathBuf::from(&decoded[1..]))
+                Ok(append_uri_segments(
+                    PathBuf::from(format!("{}\\", &decoded[1..3])),
+                    &decoded[4..],
+                ))
             }
             #[cfg(not(windows))]
             {
-                if is_drive {
-                    return Err(SourceAccessError::UnsupportedPlatform(uri.clone()));
-                }
-                Ok(PathBuf::from(decoded))
+                Ok(append_uri_segments(PathBuf::from("/"), &decoded))
             }
         }
         SourceLocation::Embedded { .. } => Err(SourceAccessError::NotLinked),
