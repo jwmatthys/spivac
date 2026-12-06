@@ -31,6 +31,21 @@ fn assert_required_fields(value: &Value, pointer: &str, fields: &[&str]) {
 }
 
 #[test]
+fn unsupported_format_versions_and_kinds_are_rejected() {
+    let (value, _) = example();
+    for (major, minor) in [(2, 0), (1, 1), (0, 0)] {
+        let mut manifest = value.clone();
+        manifest["version"] = json!({"major":major,"minor":minor});
+        let session: Session = serde_json::from_value(manifest).unwrap();
+        assert!(spivac::session::Validate::validate(&session).is_err());
+    }
+    let mut manifest = value;
+    manifest["nodes"][0]["kind_version"] = json!(2);
+    let session: Session = serde_json::from_value(manifest).unwrap();
+    assert!(spivac::session::Validate::validate(&session).is_err());
+}
+
+#[test]
 fn all_documented_manifest_record_fields_are_required() {
     let (mut value, _) = example();
     value["commands"] = json!([{
@@ -245,6 +260,9 @@ fn operation_and_selection_variant_fields_are_required() {
             .collect();
         let fields: Vec<_> = fields.iter().map(String::as_str).collect();
         assert_required_fields(&manifest, "/nodes/2/params", &fields);
+        manifest["nodes"][2]["params"]["extensions"] = json!({"org.example.operation":[1,2]});
+        let parsed: Session = serde_json::from_value(manifest.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), manifest);
     }
     for rule in [
         json!({"kind":"frequency_range","version":1,"min_hz":0.0,"max_hz":1000.0}),
@@ -264,6 +282,12 @@ fn operation_and_selection_variant_fields_are_required() {
             .collect();
         let fields: Vec<_> = fields.iter().map(String::as_str).collect();
         assert_required_fields(&manifest, "/selections/0/definition/rule", &fields);
+        manifest["selections"][0]["definition"]["extensions"] =
+            json!({"org.example.definition":true});
+        manifest["selections"][0]["definition"]["rule"]["extensions"] =
+            json!({"org.example.rule":[null]});
+        let parsed: Session = serde_json::from_value(manifest.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), manifest);
     }
     for location in [
         json!({"kind":"relative","uri":"audio/example.wav"}),
@@ -280,7 +304,20 @@ fn operation_and_selection_variant_fields_are_required() {
             .collect();
         let fields: Vec<_> = fields.iter().map(String::as_str).collect();
         assert_required_fields(&manifest, "/sources/0/location", &fields);
+        manifest["sources"][0]["location"]["extensions"] = json!({"org.example.location":42});
+        let parsed: Session = serde_json::from_value(manifest.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), manifest);
     }
+    let mut tracks = value.clone();
+    tracks["selections"][0]["domain"] = json!("tracks");
+    tracks["selections"][0]["definition"]["members"][0] = json!({"kind":"track","analysis_id":"an1","track_id":"track1","extensions":{"org.example.member":true}});
+    assert_required_fields(
+        &tracks,
+        "/selections/0/definition/members/0",
+        &["kind", "analysis_id", "track_id"],
+    );
+    let parsed: Session = serde_json::from_value(tracks.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), tracks);
 }
 
 #[test]

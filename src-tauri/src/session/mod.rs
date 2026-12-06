@@ -12,6 +12,9 @@ use std::sync::Arc;
 use thiserror::Error;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
+mod source;
+pub use source::{LinkedSourceStatus, RelinkResult, SourceAccessError};
+
 pub(crate) const MAX_ANALYSIS_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 
@@ -109,7 +112,7 @@ impl Validate for Session {
                     }
                 }
                 SourceLocation::Relative { uri, .. } => {
-                    if uri.is_empty() || uri.starts_with('/') || uri.contains(['\\', '\0', ':']) {
+                    if source::validate_relative_uri(uri).is_err() {
                         return Err(invalid(format!(
                             "invalid relative source URI for {}",
                             source.id
@@ -117,7 +120,7 @@ impl Validate for Session {
                     }
                 }
                 SourceLocation::AbsoluteFile { uri, .. } => {
-                    if !uri.starts_with("file:///") || uri.contains(['\\', '\0']) {
+                    if source::validate_absolute_uri(uri).is_err() {
                         return Err(invalid(format!("invalid file URI for {}", source.id)));
                     }
                 }

@@ -14,7 +14,7 @@ of these tests alone.
 | Module | Current implementation |
 | --- | --- |
 | `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command and playback records. |
-| `session` | Format 1.0 manifest validation, atomic ZIP save/load, duplicate JSON-key rejection, lazy SHA-256 verification, multi-chunk round trips and tested extension preservation. Missing archive assets include their paths in errors. |
+| `session` | Format 1.0 manifest validation, atomic ZIP save/load, duplicate JSON-key rejection, lazy SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; explicit full-analysis integrity verification. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
@@ -54,13 +54,17 @@ cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
 cargo clippy --manifest-path src-tauri/Cargo.toml --no-default-features --all-targets -- -D warnings
 ```
 
-Local Linux results: **113 tests passed**, with three manual measurements
-ignored by default; both large measurements were run separately and passed.
+Local Linux results: **120 tests passed**, with four tests ignored by default:
+three manual measurements and one known-failing cache-integrity regression.
+Both large measurements were run separately and passed; the regression was
+run separately and failed as expected, demonstrating stale cached output.
 Strict core-only Clippy passes. The source-instrumented results and numeric
 comparison policy are in [COVERAGE_REPORT.md](COVERAGE_REPORT.md). The
 format audit and its gaps are in
 [FORMAT_CONFORMANCE_REPORT.md](FORMAT_CONFORMANCE_REPORT.md).
-Cross-platform numerical equivalence is not yet verified.
+The numerical golden test passed on Linux, Windows and macOS for committed
+baseline `b107103`; broader numerical equivalence and the new source-link
+code have not yet been verified across platforms.
 
 The reader limits the manifest and each uncompressed analysis chunk to
 64 MiB and the archive to 100,000 entries. Save rejects an asset that
@@ -71,8 +75,8 @@ are rejected explicitly.
 ## Performance observation
 
 The release-mode synthetic 10,000- and 100,000-frame fixtures passed.
-The 100,000-frame run saved in 4.27 s, reopened its manifest in 7.03 ms,
-and inspected one frame in 6.12 ms; peak test-process RSS was 176,628 KiB,
+The 100,000-frame run saved in 4.29 s, reopened its manifest in 7.30 ms,
+and inspected one frame in 6.26 ms; peak test-process RSS was 176,932 KiB,
 including fixture creation. These are single Linux measurements, not
 steady-state memory or performance guarantees. Workload, cache statistics,
 limitations and reproduction steps are in
@@ -80,10 +84,12 @@ limitations and reproduction steps are in
 
 ## Remaining work and risks
 
-1. Complete format 1.0 conformance: URI syntax and resolution, linked-source
-   access/identity and relink reporting, all extension variants, and
-   adversarial resource and container cases. Lazy loading does not verify
-   unread chunk contents or cross-chunk invariants at session open.
+1. Complete format 1.0 conformance: the URI parser accepts only a safe subset
+   of legal file URI paths; consent and portability warning integration, all
+   extension cases, and adversarial resource and container cases remain.
+   Lazy loading does not verify unread chunk contents or cross-chunk
+   invariants at session open. Relinking verifies the candidate at inspection
+   time, not at a subsequent use.
 2. The cache uses a linear LRU lookup and reserializes dependency paths on
    requests. It does not deduplicate concurrent in-flight jobs, cancel stale
    work, enforce worker backpressure or account for all allocations held by
@@ -93,12 +99,13 @@ limitations and reproduction steps are in
 3. Cached results assume that verified analysis assets remain immutable.
    Archive replacement or ordinary modification changes the cache key, but
    file metadata is not cryptographic proof: an in-place change preserving
-   size and modification time can evade detection on a cache hit. Chunks are
-   rehashed when loaded, not on every cached evaluation.
+   size and modification time produces a stale cache hit in the reproduced
+   regression. Chunks are rehashed when loaded, not on every cached
+   evaluation. Stronger integrity protection is required.
 4. Expand multi-layer, live-selection and multi-platform integration tests.
-   The documented numerical policy is tested locally but has not been
-   verified across architectures; discrete boundary decisions need special
-   attention.
+   The documented numerical golden cases passed on all three platforms at
+   the committed baseline, but broader cases and discrete boundary decisions
+   need verification.
 5. The synthetic scale tests use a single project head for their alternating
    branches and only frozen graph outputs. Larger distinct branch histories,
    long paths, full-timeline operations, concurrency and real-world audio
@@ -106,7 +113,10 @@ limitations and reproduction steps are in
 
 ## Recommended next phase
 
-Resolve the documented conformance and integrity gaps and verify supported
-platforms before proceeding to rustfft, WAV loading, peak detection and
-Hungarian tracking in that order. Tracks represent inferred continuity, not
-musical objects.
+**Decision: NO**, the foundation is not complete. Resolve the reproduced
+cache-integrity failure, remaining required format and URI compatibility
+gaps, source authorization/access integration, and native platform validation
+of current changes before beginning analysis-engine work. Once the exit
+criteria are met, the requested order is WAV loading, rustfft, peak detection,
+then Hungarian tracking. Tracks represent inferred continuity, not musical
+objects.

@@ -14,17 +14,17 @@ not the scale fixture. Data is synthetic and compresses unusually well.
 | --- | ---: | ---: |
 | Observations / chunks | 80,000 / 40 | 800,000 / 391 |
 | JSONL / ZIP bytes | 9,063,083 / 377,783 | 91,661,407 / 3,743,991 |
-| Create fixture | 103 ms | 884 ms |
-| Save / reopen manifest | 463 ms / 2.73 ms | 4.274 s / 7.03 ms |
-| Construct evaluator | 1.12 ms | 1.48 ms |
-| Inspect one frame / freeze | 5.22 ms / 5.17 ms | 6.12 ms / 6.58 ms |
-| Evaluate both graph outputs | 3.79 ms | 14.94 ms |
-| 40 repeated evaluations | 4.64 ms | 14.62 ms |
-| 10 undo + 10 redo | 45.74 ms | 53.07 ms |
-| Resave | 392 ms | 4.596 s |
+| Create fixture | 102 ms | 867 ms |
+| Save / reopen manifest | 465 ms / 2.73 ms | 4.292 s / 7.30 ms |
+| Construct evaluator | 1.11 ms | 1.51 ms |
+| Inspect one frame / freeze | 6.37 ms / 5.32 ms | 6.26 ms / 6.44 ms |
+| Evaluate both graph outputs | 3.67 ms | 14.01 ms |
+| 40 repeated evaluations | 5.74 ms | 14.76 ms |
+| 10 undo + 10 redo | 46.54 ms | 53.23 ms |
+| Resave | 392 ms | 4.577 s |
 | Cache hits / misses / evictions | 42 / 38 / 29 | 42 / 38 / 33 |
-| Final cache estimated bytes | 119,070 | 419,274 |
-| Peak RSS | 22,784 KiB | 176,628 KiB |
+| Final cache estimated bytes | 119,056 | 419,256 |
+| Peak RSS | 23,152 KiB | 176,932 KiB |
 
 Peak RSS is for the **whole test process**, including generation and holding
 all uncompressed fixture bytes, validation, archive save/load, views and
@@ -57,9 +57,18 @@ cargo test --release --manifest-path src-tauri/Cargo.toml --no-default-features 
   budget is an estimate, not a hard bound on actual process memory; callers
   may retain evicted results and the analysis store's chunk cache is separate.
 - Archive path, size and modification time are not cryptographic identity.
-  An in-place modification that preserves size and mtime can yield a stale
-  cache hit without rehashing. Chunk digests are verified on reads, not each
-  hit. This remains a correctness/integrity risk, not a proven-safe cache.
+  A test overwrote the archive in place with zero bytes of the same length
+  and restored its mtime. The subsequent cached evaluation returned success
+  instead of an error on Linux. The ignored regression test
+  `cached_result_rejects_same_size_archive_corruption_with_restored_mtime`
+  fails when explicitly run. Chunk digests are verified on reads, not each
+  hit. **Additional integrity protection is required** before considering
+  cache correctness complete. Metadata identity is acceptable only under an
+  unenforced assumption that session archives cannot change while cached.
+- Replacing linked audio with different bytes is detected by explicit source
+  inspection. Cached spectral results remain valid because they derive from
+  the durable analysis, not the current audio file. Relinking changes source
+  metadata in the key; it does not regenerate analysis.
 - There is no in-flight work deduplication, cancellation, global memory
   budget or backpressure. Dependency key serialization and linear LRU work
   grow with graph/chunk metadata. Captured-selection resolution may search

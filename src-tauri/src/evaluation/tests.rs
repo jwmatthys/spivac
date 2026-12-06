@@ -663,6 +663,34 @@ fn cache_misses_after_archive_is_replaced_with_corrupt_data() {
 }
 
 #[test]
+#[ignore = "known integrity gap: same-size archive changes with restored mtime can produce stale hits"]
+fn cached_result_rejects_same_size_archive_corruption_with_restored_mtime() {
+    let (directory, session) = example();
+    let path = directory.path().join("input.spivac");
+    let loaded = LoadedSession::open(&path).unwrap();
+    let id = session.analyses[0].id.clone();
+    let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let mut evaluator = Evaluator::new(&session, stores).unwrap();
+    let target = NodeId::new("node_freeze").unwrap();
+    evaluator.evaluate(&target).unwrap();
+
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.fill(0);
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    assert!(
+        evaluator.evaluate(&target).is_err(),
+        "cached result hid archive corruption"
+    );
+}
+
+#[test]
 fn evicted_views_remain_usable_and_recompute_identically() {
     let (directory, session) = example();
     let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
