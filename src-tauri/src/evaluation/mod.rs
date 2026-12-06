@@ -392,6 +392,11 @@ impl<'a> Evaluator<'a> {
         let scope = Some((start, end));
         let key = self.cache_key(target, scope)?;
         if let Some(result) = self.cache.get(&key)? {
+            if self.cache_key(target, scope)? != key {
+                return Err(EvaluationError::Invalid(
+                    "analysis archive changed during evaluation".into(),
+                ));
+            }
             return Ok(result);
         }
         let mut path = Vec::new();

@@ -23,6 +23,8 @@ pub enum AnalysisError {
     TrackNotFound(TrackId),
     #[error("observation {0} not found")]
     ObservationNotFound(ObservationId),
+    #[error("analysis archive changed during access")]
+    ArchiveChanged,
 }
 
 pub struct AnalysisStore {
@@ -48,7 +50,17 @@ impl AnalysisStore {
 
     pub(crate) fn cache_identity(&self) -> Result<Vec<u8>, AnalysisError> {
         let path = self.archive_path.canonicalize()?;
-        let metadata = File::open(&path)?.metadata()?;
+        let mut file = File::open(&path)?;
+        let metadata = file.metadata()?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+        }
         let modified = metadata.modified()?;
         let mut identity = path.as_os_str().as_encoded_bytes().to_vec();
         identity.extend_from_slice(&metadata.len().to_le_bytes());
@@ -65,6 +77,7 @@ impl AnalysisStore {
                 identity.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
             }
         }
+        identity.extend_from_slice(&digest.finalize());
         Ok(identity)
     }
 
@@ -75,9 +88,22 @@ impl AnalysisStore {
 
     pub fn chunk(&mut self, index: usize) -> Result<Arc<[AnalysisFrame]>, AnalysisError> {
         let identity = self.cache_identity()?;
-        if self.loaded_identity.as_ref() != Some(&identity) {
+        let frames = self.chunk_with_identity(index, &identity)?;
+        if self.cache_identity()? != identity {
+            self.clear_cache();
+            return Err(AnalysisError::ArchiveChanged);
+        }
+        Ok(frames)
+    }
+
+    fn chunk_with_identity(
+        &mut self,
+        index: usize,
+        identity: &[u8],
+    ) -> Result<Arc<[AnalysisFrame]>, AnalysisError> {
+        if self.loaded_identity.as_deref() != Some(identity) {
             self.loaded.clear();
-            self.loaded_identity = Some(identity);
+            self.loaded_identity = Some(identity.to_vec());
         }
         if let Some(frames) = self.loaded.get(&index) {
             return Ok(Arc::clone(frames));
@@ -214,11 +240,12 @@ impl AnalysisStore {
     }
 
     pub fn verify_all(&mut self) -> Result<(), AnalysisError> {
+        let identity = self.cache_identity()?;
         let mut observations = BTreeSet::new();
         let mut previous_time = None;
         for index in 0..self.analysis.chunks.len() {
             let path = self.analysis.chunks[index].path.clone();
-            for frame in self.chunk(index)?.iter() {
+            for frame in self.chunk_with_identity(index, &identity)?.iter() {
                 if previous_time.is_some_and(|time| frame.timestamp_seconds < time) {
                     return Err(invalid(&path, "timestamps decrease across chunks"));
                 }
@@ -230,6 +257,10 @@ impl AnalysisStore {
                 }
             }
             self.loaded.remove(&index);
+        }
+        if self.cache_identity()? != identity {
+            self.clear_cache();
+            return Err(AnalysisError::ArchiveChanged);
         }
         Ok(())
     }

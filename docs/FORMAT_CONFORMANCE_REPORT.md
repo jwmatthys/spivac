@@ -18,7 +18,7 @@ below are **Implemented**, **Partially Implemented**, and **Not Implemented**.
 | Embedded audio and assets | Partially Implemented: required archive entries and stored-asset length/hash are checked when read or saved; adversarial embedded-source cases need broader tests. |
 | Resource limits | Partially Implemented: manifest and individual uncompressed chunks have 64 MiB limits; archive entries are limited to 100,000; save bounds an asset by its declared length. Oversized chunk and save-asset cases are tested. Exact manifest/entry-count boundaries, compressed-bomb and aggregate-memory behavior are not stress-tested. These implementation limits can reject otherwise valid format files. |
 | Unsupported semantics and migrations | Partially Implemented: unknown core fields/versions are rejected; original destination survives tested save failure. Migration and read-only inspection are not implemented and migration-failure behavior is untested. |
-| Disposable caches, no implicit analysis | Partially Implemented: tested core evaluation and stored-analysis reload do not invoke an analysis engine. A reproduced stale-hit defect remains; see [CACHE_VALIDATION_REPORT.md](CACHE_VALIDATION_REPORT.md). |
+| Disposable caches, no implicit analysis | Partially Implemented: tested core evaluation and stored-analysis reload do not invoke an analysis engine. Archive-content fingerprints reject the reproduced stale-hit scenario; concurrency and full format conformance remain unverified. See [CACHE_VALIDATION_REPORT.md](CACHE_VALIDATION_REPORT.md). |
 | Native cross-platform source handling | Not Implemented as verified behavior: the new source code has only been run on Linux, not Windows or macOS. |
 
 ## Linked source URI and relink policy

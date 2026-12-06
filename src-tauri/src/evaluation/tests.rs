@@ -663,17 +663,45 @@ fn cache_misses_after_archive_is_replaced_with_corrupt_data() {
 }
 
 #[test]
-#[ignore = "known integrity gap: same-size archive changes with restored mtime can produce stale hits"]
 fn cached_result_rejects_same_size_archive_corruption_with_restored_mtime() {
     let (directory, session) = example();
     let path = directory.path().join("input.spivac");
     let loaded = LoadedSession::open(&path).unwrap();
     let id = session.analyses[0].id.clone();
     let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
-    let mut evaluator = Evaluator::new(&session, stores).unwrap();
+    let cache = EvaluationCache::default();
+    let mut evaluator = Evaluator::with_cache(&session, stores, cache.clone()).unwrap();
     let target = NodeId::new("node_freeze").unwrap();
     evaluator.evaluate(&target).unwrap();
+    let old_stats = cache.stats().unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let modified = metadata.modified().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.fill(0);
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    let current = std::fs::metadata(&path).unwrap();
+    assert_eq!(current.len(), metadata.len());
+    assert_eq!(current.modified().unwrap(), modified);
+    assert!(
+        evaluator.evaluate(&target).is_err(),
+        "cached result hid archive corruption"
+    );
+    assert!(cache.stats().unwrap().misses > old_stats.misses);
+}
 
+#[test]
+fn cached_chunk_rejects_same_size_archive_corruption_with_restored_mtime() {
+    let (directory, session) = example();
+    let path = directory.path().join("input.spivac");
+    let loaded = LoadedSession::open(&path).unwrap();
+    let mut store = loaded.analysis_store(&session.analyses[0].id).unwrap();
+    store.frame(0).unwrap();
     let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
     let mut bytes = std::fs::read(&path).unwrap();
     bytes.fill(0);
@@ -684,10 +712,100 @@ fn cached_result_rejects_same_size_archive_corruption_with_restored_mtime() {
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(modified))
         .unwrap();
-    assert!(
-        evaluator.evaluate(&target).is_err(),
-        "cached result hid archive corruption"
+    assert!(store.frame(0).is_err());
+}
+
+#[test]
+fn scoped_cache_rejects_replaced_archive_with_same_size_and_mtime() {
+    let (directory, session) = example();
+    let path = directory.path().join("input.spivac");
+    let loaded = LoadedSession::open(&path).unwrap();
+    let id = session.analyses[0].id.clone();
+    let cache = EvaluationCache::default();
+    let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let mut evaluator = Evaluator::with_cache(&session, stores, cache.clone()).unwrap();
+    let target = NodeId::new("node_source").unwrap();
+    evaluator.evaluate_frames(&target, 0, 1).unwrap();
+    let old_stats = cache.stats().unwrap();
+    let metadata = std::fs::metadata(&path).unwrap();
+    let modified = metadata.modified().unwrap();
+    let replacement = directory.path().join("replacement.spivac");
+    std::fs::write(&replacement, vec![0; metadata.len() as usize]).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
     );
+    assert!(evaluator.evaluate_frames(&target, 0, 1).is_err());
+    assert!(cache.stats().unwrap().misses > old_stats.misses);
+}
+
+#[test]
+fn manifest_only_mutation_with_same_size_and_mtime_invalidates_cached_views() {
+    let (session, assets) = crate::session::tests::example();
+    let archive_bytes = |session: &Session| {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("manifest.json", options).unwrap();
+        serde_json::to_writer(&mut writer, session).unwrap();
+        for (name, data) in &assets {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("session.spivac");
+    let initial = archive_bytes(&session);
+    std::fs::write(&path, &initial).unwrap();
+    let loaded = LoadedSession::open(&path).unwrap();
+    let id = session.analyses[0].id.clone();
+    let cache = EvaluationCache::default();
+    let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let mut evaluator = Evaluator::with_cache(&session, stores, cache.clone()).unwrap();
+    let target = NodeId::new("node_transpose").unwrap();
+    let before = evaluator.evaluate(&target).unwrap();
+    let old_stats = cache.stats().unwrap();
+
+    let mut changed = session.clone();
+    if let Transformation::Transpose { amount, .. } = &mut changed.nodes[2].operation {
+        *amount = 8.0;
+    } else {
+        panic!("fixture must contain transpose");
+    }
+    let replacement = archive_bytes(&changed);
+    assert_eq!(initial.len(), replacement.len());
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, replacement).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        modified
+    );
+
+    let result = evaluator.evaluate(&target).unwrap();
+    assert_eq!(*before, *result);
+    assert!(!Arc::ptr_eq(&before, &result));
+    assert!(cache.stats().unwrap().misses > old_stats.misses);
+    drop(evaluator);
+    let reloaded = LoadedSession::open(&path).unwrap();
+    let stores = BTreeMap::from([(id.clone(), reloaded.analysis_store(&id).unwrap())]);
+    let result = Evaluator::with_cache(&reloaded.session, stores, cache)
+        .unwrap()
+        .evaluate(&target)
+        .unwrap();
+    assert!((frequency(&result) - 440.0 * 2.0_f64.powf(8.0 / 12.0)).abs() < 1e-10);
 }
 
 #[test]

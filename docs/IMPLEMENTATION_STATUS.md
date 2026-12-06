@@ -26,8 +26,9 @@ analysis, FFT, playback, spectrogram or UI implementation is included.
 
 ## Evaluation and caching
 
-`Evaluator::evaluate_frames` requests overlapping chunks for frame-local
-operations. Freeze requests its resolved frame and neighbors, extending the
+`Evaluator::evaluate_frames` decodes overlapping chunks for frame-local
+operations, but archive fingerprinting reads the entire compressed archive
+even for scoped requests. Freeze requests its resolved frame and neighbors, extending the
 search across equal timestamps. Captured selections first resolve against
 the requested input; missing members are searched incrementally in upstream
 chunks rather than materializing the complete timeline. A missing member can
@@ -39,7 +40,8 @@ cross-chunk ordering and analysis-wide observation uniqueness require
 `EvaluationCache` can be shared by evaluators using `with_cache`. Keys include
 the evaluator version, exact scope, ordered node path, referenced selection
 definitions, analysis metadata, source provenance and archive identity
-(canonical path, size and modification time). Key equality compares the
+(canonical path, size, modification time and SHA-256 of archive bytes).
+Key equality compares the
 complete encoded key, not just a hash. New dependencies use new keys;
 old branch and undo results remain reusable until eviction. Results are
 published only after successful evaluation; cache misses and eviction never
@@ -54,17 +56,16 @@ cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
 cargo clippy --manifest-path src-tauri/Cargo.toml --no-default-features --all-targets -- -D warnings
 ```
 
-Local Linux results: **120 tests passed**, with four tests ignored by default:
-three manual measurements and one known-failing cache-integrity regression.
-Both large measurements were run separately and passed; the regression was
-run separately and failed as expected, demonstrating stale cached output.
+Local Linux results: **124 tests passed**, with three manual measurements
+ignored by default. Both large measurements were run separately and passed;
+the previously failing cache-integrity regression now passes normally.
 Strict core-only Clippy passes. The source-instrumented results and numeric
 comparison policy are in [COVERAGE_REPORT.md](COVERAGE_REPORT.md). The
 format audit and its gaps are in
 [FORMAT_CONFORMANCE_REPORT.md](FORMAT_CONFORMANCE_REPORT.md).
 The numerical golden test passed on Linux, Windows and macOS for committed
-baseline `b107103`; broader numerical equivalence and the new source-link
-code have not yet been verified across platforms.
+baseline `b107103`; broader numerical equivalence and the current cache
+identity changes have not yet been verified across platforms.
 
 The reader limits the manifest and each uncompressed analysis chunk to
 64 MiB and the archive to 100,000 entries. Save rejects an asset that
@@ -75,8 +76,8 @@ are rejected explicitly.
 ## Performance observation
 
 The release-mode synthetic 10,000- and 100,000-frame fixtures passed.
-The 100,000-frame run saved in 4.29 s, reopened its manifest in 7.30 ms,
-and inspected one frame in 6.26 ms; peak test-process RSS was 176,932 KiB,
+The 100,000-frame run saved in 4.25 s, reopened its manifest in 7.16 ms,
+and inspected one frame in 144.42 ms; peak test-process RSS was 176,548 KiB,
 including fixture creation. These are single Linux measurements, not
 steady-state memory or performance guarantees. Workload, cache statistics,
 limitations and reproduction steps are in
@@ -96,12 +97,10 @@ limitations and reproduction steps are in
    active callers. `AnalysisStore`'s public chunk cache is not independently
    budgeted. Large chunks, whole-view evaluation and long graph paths still
    need broader profiling and stronger memory controls.
-3. Cached results assume that verified analysis assets remain immutable.
-   Archive replacement or ordinary modification changes the cache key, but
-   file metadata is not cryptographic proof: an in-place change preserving
-   size and modification time produces a stale cache hit in the reproduced
-   regression. Chunks are rehashed when loaded, not on every cached
-   evaluation. Stronger integrity protection is required.
+3. Full archive hashing avoids the reproduced stale hit, but causes
+   substantial raw I/O and CPU overhead, including for scoped and cached
+   evaluation. Concurrent external rewrites are not synchronized into a
+   transactional snapshot. SHA-256 is an integrity check, not authentication.
 4. Expand multi-layer, live-selection and multi-platform integration tests.
    The documented numerical golden cases passed on all three platforms at
    the committed baseline, but broader cases and discrete boundary decisions
@@ -113,9 +112,9 @@ limitations and reproduction steps are in
 
 ## Recommended next phase
 
-**Decision: NO**, the foundation is not complete. Resolve the reproduced
-cache-integrity failure, remaining required format and URI compatibility
-gaps, source authorization/access integration, and native platform validation
+**Decision: NO**, the foundation is not complete. The reproduced
+cache-integrity failure is fixed, but resolve the remaining required format
+and URI compatibility gaps, source authorization/access integration, and native platform validation
 of current changes before beginning analysis-engine work. Once the exit
 criteria are met, the requested order is WAV loading, rustfft, peak detection,
 then Hungarian tracking. Tracks represent inferred continuity, not musical

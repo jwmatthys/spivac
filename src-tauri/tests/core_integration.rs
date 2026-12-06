@@ -221,8 +221,20 @@ fn branch_checkout_undo_redo_and_reload_reuse_shared_results() {
     drop(evaluator);
     undo(&mut session).unwrap();
     assert_eq!(session.history.current_workspace, alpha.id);
+    let mut evaluator = Evaluator::with_cache(&session, stores(), cache.clone()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &alpha_view,
+        &evaluator.evaluate(&alpha_node.id).unwrap()
+    ));
+    drop(evaluator);
     redo(&mut session).unwrap();
     assert_eq!(session.history.current_workspace, beta.id);
+    let mut evaluator = Evaluator::with_cache(&session, stores(), cache.clone()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &beta_view,
+        &evaluator.evaluate(&beta_node.id).unwrap()
+    ));
+    drop(evaluator);
     undo(&mut session).unwrap();
     let path = directory.path().join("branches.spivac");
     save(&path, &session, &original.assets()).unwrap();

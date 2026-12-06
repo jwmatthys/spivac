@@ -4,22 +4,22 @@
 
 Linux x86_64, rustc 1.100.1 / LLVM 23.1.5, debug core-only tests, Rust
 `-C instrument-coverage` and matching `llvm-profdata`/`llvm-cov`. Profiles
-from the unit and integration test executables were merged. Four tests were
-ignored: one small cache measurement, two scale measurements (run separately
-in release mode), and a known-failing cache integrity regression (run
-separately and confirmed to fail). 120 tests passed in the instrumented run.
+from the unit and integration test executables were merged. Three manual
+measurements were ignored; the two scale measurements were run separately
+in release mode. 124 tests passed in the instrumented run, including the
+previously failing cache integrity regression.
 
 | File/category | Lines covered | Regions covered | Functions executed |
 | --- | ---: | ---: | ---: |
 | Domain | 50/50 (100.00%) | 63/64 (98.44%) | 12/12 (100.00%) |
 | Session manifest | 798/921 (86.64%) | 843/1,019 (82.73%) | 102/121 (84.30%) |
 | Source links | 163/189 (86.24%) | 166/199 (83.42%) | 24/29 (82.76%) |
-| Analysis storage | 169/213 (79.34%) | 166/229 (72.49%) | 15/23 (65.22%) |
+| Analysis storage | 191/239 (79.92%) | 191/261 (73.18%) | 16/24 (66.67%) |
 | Graph | 246/253 (97.23%) | 242/250 (96.80%) | 32/32 (100.00%) |
 | Workspace | 267/294 (90.82%) | 332/365 (90.96%) | 24/29 (82.76%) |
-| Evaluation engine | 519/706 (73.51%) | 524/734 (71.39%) | 49/82 (59.76%) |
+| Evaluation engine | 521/711 (73.28%) | 528/740 (71.35%) | 49/82 (59.76%) |
 | Evaluation cache | 79/97 (81.44%) | 71/95 (74.74%) | 10/13 (76.92%) |
-| `core_integration.rs` test source | 273/275 (99.27%) | 315/317 (99.37%) | 15/15 (100.00%) |
+| `core_integration.rs` test source | 285/287 (99.30%) | 331/333 (99.40%) | 15/15 (100.00%) |
 | `format_conformance.rs` test source | 474/474 (100.00%) | 553/553 (100.00%) | 13/13 (100.00%) |
 | `source_links.rs` test source | 177/179 (98.88%) | 221/223 (99.10%) | 8/8 (100.00%) |
 
@@ -60,8 +60,8 @@ The golden test passed on Linux, Windows and macOS in GitHub Actions
 [run 47627866299](https://github.com/jwmatthys/spivac/actions/runs/47627866299)
 for commit `b107103`; each job log explicitly reports the test as `ok`.
 These compare each platform to the same constants, not raw platform output to
-one another, and the later uncommitted source-link changes have not been
-tested on Windows/macOS. Broader numerical behavior remains unverified:
+one another. The cache identity changes in this work have not been tested on
+Windows/macOS. Broader numerical behavior remains unverified:
 selection and quantization boundary decisions can differ even when numbers
 are close; tolerance must not hide a changed member or quantized choice.
 No bit-identical floating-point guarantee is made.
