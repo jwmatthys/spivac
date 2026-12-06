@@ -1,0 +1,30 @@
+[package]
+name = "spivac"
+version = "0.1.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = "2.0"
+
+[dependencies]
+tauri = { version = "2.0", features = [] }
+tauri-plugin-shell = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["full"] }
+log = "0.4"
+env_logger = "0.11"
+
+# Audio analysis
+rubato = "0.14"  # Resampling
+
+# Audio I/O
+cpal = "0.18"
+
+# File I/O
+anyhow = "1.0"
+thiserror = "1.0"
+hound = "3.5"  # WAV file reading
+
+[features]
+default = []

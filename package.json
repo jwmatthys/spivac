@@ -1,0 +1,20 @@
+{
+  "name": "spivac",
+  "version": "0.1.0",
+  "description": "Spectral Information Visual Aid for Composers - Modern Rust/React implementation",
+  "type": "module",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/api": "^2.0",
+    "@tauri-apps/cli": "^2.13.0",
+    "@vitejs/plugin-react": "^4.2.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.3.3",
+    "vite": "^5.0.10"
+  }
+}

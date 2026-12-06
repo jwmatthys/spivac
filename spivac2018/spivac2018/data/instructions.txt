@@ -1,0 +1,40 @@
+by Joel Matthys
+
+This program imports SPEAR audio analysis and displays snapshots of the
+strongest partials. The user may also manipulate the spectrum
+arithmatically, geometrically and/or exponentially.
+
+To open a new analysis, click the 'load' button in the lower right corner.
+Click and mouse along the graph at the top of the screen to select a single
+frame of audio.
+
+The main window displays the individual harmonics sorted strongest (left)
+to quietest (right). The vertical position represents the relative
+frequency, and the text size the relative amplitude.
+
+The spacebar toggles between showing the frequencies in Hertz, the MIDI
+note number (middle C = 60) and the note name (middle C = C4).
+
+The boxes in the lower right allow the user to enter transposition data,
+which is applied to the frequencies and shown immediately on screen.
+From left to right, the boxes alter the frequencies arithmatically,
+geometrically and exponentially. The pivot parameter is a chosen center
+frequency around which the multiplication and exponential distortions
+are calculated.
+
+Clicking on a partial selects it, allowing you to transpose it to equal
+temperament or designate it as a pivot point for spectral distortion.
+
+Right-click or press 'x' to export the data from the current frame
+(including transpositions) to a text file.
+
+     Arrow left/right: move one frame forward/backward
+     Arrow up/down: increase or decrease number of harmonics
+     Space: switch views (frequency, MIDI, note name)
+     T: adjust selected partial to equal temperament scale
+     P: designate selected partial as pivot frequency
+     R: reset pivot and frequency alterations
+     X: write current data to file
+     S: toggle sound on/off
+     H: toggle help on/off
+     Q or ESC: exit

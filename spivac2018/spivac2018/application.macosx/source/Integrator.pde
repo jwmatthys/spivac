@@ -1,0 +1,71 @@
+class Integrator
+{
+
+  final float DAMPING = 0.4f;
+  final float ATTRACTION = 0.15f;
+
+  float value;
+  float vel;
+  float accel;
+  float force;
+  float mass = 1;
+
+  float damping = DAMPING;
+  float attraction = ATTRACTION;
+  boolean targeting;
+  float target;
+
+
+  Integrator()
+  {
+  }
+
+
+  Integrator(float value)
+  {
+    this.value = value;
+  }
+
+
+  Integrator(float value, float damping, float attraction)
+  {
+    this.value = value;
+    this.damping = damping;
+    this.attraction = attraction;
+  }
+
+
+  void set(float v)
+  {
+    value = v;
+  }
+
+
+  void update()
+  {
+    if (targeting)
+    {
+      force += attraction * (target - value);      
+    }
+
+    accel = force / mass;
+    vel = (vel + accel) * damping;
+    value += vel;
+    force = 0;
+  }
+
+
+  void target(float t)
+  {
+    targeting = true;
+    if (t>0)
+    target = t;
+    else target = 0;
+  }
+
+
+  void noTarget()
+  {
+    targeting = false;
+  }
+}

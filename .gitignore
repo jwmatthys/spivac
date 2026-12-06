@@ -1,0 +1,31 @@
+# Node
+node_modules/
+*.pem
+dist/
+dist-ssr/
+*.local
+
+# Vite
+.vite
+
+# Rust
+/target
+Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Build artifacts
+*.dmg
+*.exe
+*.msi
+*.app
+*.AppImage
+*.deb
