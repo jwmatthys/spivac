@@ -17,14 +17,18 @@ jobs:
           - os: ubuntu-latest
             platform: linux
             arch: x86_64
+            target: x86_64-unknown-linux-gnu
             
           - os: windows-latest
             platform: windows
             arch: x86_64
+            target: x86_64-pc-windows-msvc
             
+          # Apple Silicon is the supported macOS target; Intel builds are not tested.
           - os: macos-latest
             platform: macos
             arch: aarch64
+            target: aarch64-apple-darwin
 
     steps:
       - uses: actions/checkout@v4
@@ -37,43 +41,60 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.arch }}-unknown-${{ matrix.os == 'ubuntu-latest' && 'linux-gnu' || matrix.os == 'macos-latest' && 'apple-darwin' || 'pc-windows-msvc' }}
+          targets: ${{ matrix.target }}
+
+      # Core tests run without Tauri or its native desktop dependencies.
+      - name: Run core tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
 
       - name: Install dependencies (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev
 
       - name: Install npm dependencies
         run: npm ci
 
       - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
 
       - name: Build Tauri app
-        run: npm run build
+        run: npm run build -- --target ${{ matrix.target }}
 
-      - name: Upload artifacts (Linux)
+      # AppImage is portable; deb supports package-manager installation.
+      - name: Upload AppImage (Linux)
         if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v4
         with:
-          name: spivac-linux-${{ matrix.arch }}
-          path: src-tauri/target/release/bundle/appimage/*
+          name: spivac-linux-${{ matrix.arch }}-appimage
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload deb (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spivac-linux-${{ matrix.arch }}-deb
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
+          if-no-files-found: error
           retention-days: 30
 
       - name: Upload artifacts (Windows)
         if: matrix.os == 'windows-latest'
         uses: actions/upload-artifact@v4
         with:
-          name: spivac-windows-${{ matrix.arch }}
-          path: src-tauri/target/release/bundle/nsis/*
+          name: spivac-windows-${{ matrix.arch }}-nsis
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+          if-no-files-found: error
           retention-days: 30
 
       - name: Upload artifacts (macOS)
         if: matrix.os == 'macos-latest'
         uses: actions/upload-artifact@v4
         with:
-          name: spivac-macos-${{ matrix.arch }}
-          path: src-tauri/target/release/bundle/dmg/*
+          name: spivac-macos-${{ matrix.arch }}-dmg
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          if-no-files-found: error
           retention-days: 30

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "tauri dev",
     "dev:frontend": "vite --strictPort",
+    "build:frontend": "vite build",
     "build": "tauri build",
     "tauri": "tauri"
   },
