@@ -323,4 +323,73 @@ mod tests {
         ));
         assert_eq!(session, original);
     }
+
+    #[test]
+    fn empty_undo_does_not_change_session() {
+        let (mut session, _) = crate::session::tests::example();
+        let before = session.clone();
+        assert!(matches!(
+            undo(&mut session),
+            Err(WorkspaceError::EmptyHistory("undo"))
+        ));
+        assert_eq!(session, before);
+    }
+
+    #[test]
+    fn empty_redo_does_not_change_session() {
+        let (mut session, _) = crate::session::tests::example();
+        let before = session.clone();
+        assert!(matches!(
+            redo(&mut session),
+            Err(WorkspaceError::EmptyHistory("redo"))
+        ));
+        assert_eq!(session, before);
+    }
+
+    #[test]
+    fn multiple_undo_redo_steps_restore_exact_snapshots() {
+        let (mut session, _) = crate::session::tests::example();
+        let initial = session.history.current_workspace.clone();
+        let (first, command) = branch_command(&session, "workspace2", "branch2", "command1");
+        commit(&mut session, first.clone(), command).unwrap();
+        let (second, command) = branch_command(&session, "workspace3", "branch3", "command2");
+        commit(&mut session, second.clone(), command).unwrap();
+        undo(&mut session).unwrap();
+        assert_eq!(session.history.current_workspace, first.id);
+        undo(&mut session).unwrap();
+        assert_eq!(session.history.current_workspace, initial);
+        redo(&mut session).unwrap();
+        assert_eq!(session.history.current_workspace, first.id);
+        redo(&mut session).unwrap();
+        assert_eq!(session.history.current_workspace, second.id);
+    }
+
+    #[test]
+    fn failed_transaction_closure_is_atomic() {
+        let (mut session, _) = crate::session::tests::example();
+        let before = session.clone();
+        let result = transact(&mut session, |candidate| {
+            candidate.nodes.clear();
+            Err(WorkspaceError::InvalidInteractionState)
+        });
+        assert!(matches!(
+            result,
+            Err(WorkspaceError::InvalidInteractionState)
+        ));
+        assert_eq!(session, before);
+    }
+
+    #[test]
+    fn command_from_wrong_workspace_is_atomic() {
+        let (mut session, _) = crate::session::tests::example();
+        let before = session.clone();
+        let (workspace, mut command) =
+            branch_command(&session, "workspace2", "branch2", "command1");
+        command.before_workspace_id = WorkspaceRevisionId::new("missing").unwrap();
+        assert!(matches!(
+            commit(&mut session, workspace, command),
+            Err(WorkspaceError::WrongWorkspace)
+        ));
+        assert_eq!(session, before);
+    }
 }

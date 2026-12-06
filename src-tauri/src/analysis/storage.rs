@@ -1,5 +1,5 @@
 use crate::domain::{valid_integer, Analysis, AnalysisFrame, Observation, ObservationId, TrackId};
-use crate::session::parse_unique_json;
+use crate::session::{parse_unique_json, MAX_ANALYSIS_CHUNK_BYTES};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
@@ -29,6 +29,7 @@ pub struct AnalysisStore {
     analysis: Arc<Analysis>,
     archive_path: PathBuf,
     loaded: HashMap<usize, Arc<[AnalysisFrame]>>,
+    loaded_identity: Option<Vec<u8>>,
 }
 
 impl AnalysisStore {
@@ -37,6 +38,7 @@ impl AnalysisStore {
             analysis,
             archive_path: archive_path.into(),
             loaded: HashMap::new(),
+            loaded_identity: None,
         }
     }
 
@@ -44,11 +46,39 @@ impl AnalysisStore {
         &self.analysis
     }
 
+    pub(crate) fn cache_identity(&self) -> Result<Vec<u8>, AnalysisError> {
+        let path = self.archive_path.canonicalize()?;
+        let metadata = File::open(&path)?.metadata()?;
+        let modified = metadata.modified()?;
+        let mut identity = path.as_os_str().as_encoded_bytes().to_vec();
+        identity.extend_from_slice(&metadata.len().to_le_bytes());
+        match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => {
+                identity.push(0);
+                identity.extend_from_slice(&duration.as_secs().to_le_bytes());
+                identity.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
+            }
+            Err(error) => {
+                let duration = error.duration();
+                identity.push(1);
+                identity.extend_from_slice(&duration.as_secs().to_le_bytes());
+                identity.extend_from_slice(&duration.subsec_nanos().to_le_bytes());
+            }
+        }
+        Ok(identity)
+    }
+
     pub fn clear_cache(&mut self) {
         self.loaded.clear();
+        self.loaded_identity = None;
     }
 
     pub fn chunk(&mut self, index: usize) -> Result<Arc<[AnalysisFrame]>, AnalysisError> {
+        let identity = self.cache_identity()?;
+        if self.loaded_identity.as_ref() != Some(&identity) {
+            self.loaded.clear();
+            self.loaded_identity = Some(identity);
+        }
         if let Some(frames) = self.loaded.get(&index) {
             return Ok(Arc::clone(frames));
         }
@@ -211,7 +241,13 @@ pub(crate) fn read_verified_entry<R: Read + Seek>(
     byte_length: u64,
     expected_hash: &str,
 ) -> Result<Vec<u8>, AnalysisError> {
-    let file = archive.by_name(path)?;
+    if byte_length > MAX_ANALYSIS_CHUNK_BYTES {
+        return Err(invalid(path, "chunk exceeds 64 MiB limit"));
+    }
+    let file = archive.by_name(path).map_err(|error| match error {
+        zip::result::ZipError::FileNotFound => invalid(path, "required chunk is missing"),
+        other => AnalysisError::Archive(other),
+    })?;
     if file.size() != byte_length {
         return Err(invalid(path, "declared byte length does not match archive"));
     }

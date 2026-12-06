@@ -1,7 +1,7 @@
 use spivac::domain::*;
-use spivac::evaluation::Evaluator;
+use spivac::evaluation::{EvaluationCache, Evaluator};
 use spivac::session::{save, LoadedSession};
-use spivac::workspace::{commit, redo, undo};
+use spivac::workspace::{commit, redo, transact, undo};
 use std::collections::BTreeMap;
 
 #[path = "support/session_example.rs"]
@@ -108,4 +108,140 @@ fn analysis_track_and_observation_are_retrievable_after_reload() {
     assert_eq!(trajectory, vec![(0, observation)]);
     store.clear_cache();
     assert_eq!(store.frame(0).expect("reload frame").timestamp_seconds, 0.0);
+}
+
+#[test]
+fn branch_checkout_undo_redo_and_reload_reuse_shared_results() {
+    let (directory, mut session) = fixture();
+    let original = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let mut alpha_node = session.nodes[2].clone();
+    alpha_node.id = NodeId::new("alpha_node").unwrap();
+    if let Transformation::Transpose { amount, .. } = &mut alpha_node.operation {
+        *amount = 12.0;
+    }
+    let mut beta_node = alpha_node.clone();
+    beta_node.id = NodeId::new("beta_node").unwrap();
+    if let Transformation::Transpose { amount, .. } = &mut beta_node.operation {
+        *amount = -12.0;
+    }
+    let mut alpha_layer = session.layer_revisions[0].clone();
+    alpha_layer.id = LayerRevisionId::new("alpha_layer").unwrap();
+    alpha_layer.output_node_id = alpha_node.id.clone();
+    let mut beta_layer = alpha_layer.clone();
+    beta_layer.id = LayerRevisionId::new("beta_layer").unwrap();
+    beta_layer.output_node_id = beta_node.id.clone();
+    let mut alpha_project = session.project_revisions[0].clone();
+    alpha_project.id = ProjectRevisionId::new("alpha_project").unwrap();
+    alpha_project.layer_revision_ids = vec![alpha_layer.id.clone()];
+    let mut beta_project = alpha_project.clone();
+    beta_project.id = ProjectRevisionId::new("beta_project").unwrap();
+    beta_project.layer_revision_ids = vec![beta_layer.id.clone()];
+    let mut alpha = session.workspace_revisions[0].clone();
+    alpha.id = WorkspaceRevisionId::new("alpha_workspace").unwrap();
+    alpha.project_revision_id = alpha_project.id.clone();
+    alpha.active_branch_id = Some(BranchId::new("alpha").unwrap());
+    alpha.branches.push(Branch {
+        id: BranchId::new("alpha").unwrap(),
+        name: "Alpha".into(),
+        head_project_revision_id: alpha_project.id.clone(),
+        extensions: Extensions::new(),
+    });
+    alpha.branches.push(Branch {
+        id: BranchId::new("beta").unwrap(),
+        name: "Beta".into(),
+        head_project_revision_id: beta_project.id.clone(),
+        extensions: Extensions::new(),
+    });
+    alpha.comparison_slots.b = Some(ComparisonSlot {
+        project_revision_id: beta_project.id.clone(),
+        layer_revision_id: beta_layer.id.clone(),
+        output_node_id: beta_node.id.clone(),
+        extensions: Extensions::new(),
+    });
+    let command = |id: &str, before: WorkspaceRevisionId, after: WorkspaceRevisionId| Command {
+        id: CommandId::new(id).unwrap(),
+        kind: "branch".into(),
+        kind_version: 1,
+        description: "Change branch".into(),
+        created_at: chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap(),
+        before_workspace_id: before,
+        after_workspace_id: after,
+        extensions: Extensions::new(),
+    };
+    let first_command = command(
+        "branch_edit",
+        session.history.current_workspace.clone(),
+        alpha.id.clone(),
+    );
+    transact(&mut session, |candidate| {
+        candidate
+            .nodes
+            .extend([alpha_node.clone(), beta_node.clone()]);
+        candidate.layer_revisions.extend([alpha_layer, beta_layer]);
+        candidate
+            .project_revisions
+            .extend([alpha_project, beta_project.clone()]);
+        Ok((alpha.clone(), first_command))
+    })
+    .unwrap();
+
+    let cache = EvaluationCache::default();
+    let id = AnalysisId::new("an1").unwrap();
+    let stores = || BTreeMap::from([(id.clone(), original.analysis_store(&id).unwrap())]);
+    let mut evaluator = Evaluator::with_cache(&session, stores(), cache.clone()).unwrap();
+    let alpha_view = evaluator.evaluate(&alpha_node.id).unwrap();
+    let frozen = evaluator
+        .evaluate(&NodeId::new("node_freeze").unwrap())
+        .unwrap();
+    drop(evaluator);
+
+    let mut beta = alpha.clone();
+    beta.id = WorkspaceRevisionId::new("beta_workspace").unwrap();
+    beta.project_revision_id = beta_project.id;
+    beta.active_branch_id = Some(BranchId::new("beta").unwrap());
+    let switch = command("switch_beta", alpha.id.clone(), beta.id.clone());
+    commit(&mut session, beta.clone(), switch).unwrap();
+    let mut evaluator = Evaluator::with_cache(&session, stores(), cache.clone()).unwrap();
+    let beta_view = evaluator.evaluate(&beta_node.id).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &frozen,
+        &evaluator
+            .evaluate(&NodeId::new("node_freeze").unwrap())
+            .unwrap()
+    ));
+    assert!(
+        (alpha_view.frames[0].observations[0]
+            .observation
+            .frequency_hz
+            - 880.0)
+            .abs()
+            < 1e-10
+    );
+    assert!((beta_view.frames[0].observations[0].observation.frequency_hz - 220.0).abs() < 1e-10);
+    drop(evaluator);
+    undo(&mut session).unwrap();
+    assert_eq!(session.history.current_workspace, alpha.id);
+    redo(&mut session).unwrap();
+    assert_eq!(session.history.current_workspace, beta.id);
+    undo(&mut session).unwrap();
+    let path = directory.path().join("branches.spivac");
+    save(&path, &session, &original.assets()).unwrap();
+    let mut loaded = LoadedSession::open(path).unwrap();
+    assert_eq!(loaded.session.history.redo.len(), 1);
+    assert_eq!(
+        loaded
+            .session
+            .workspace_revisions
+            .iter()
+            .find(|w| w.id == alpha.id)
+            .unwrap()
+            .comparison_slots
+            .b,
+        alpha.comparison_slots.b
+    );
+    redo(&mut loaded.session).unwrap();
+    let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let mut restored = Evaluator::with_cache(&loaded.session, stores, cache).unwrap();
+    assert_eq!(*restored.evaluate(&alpha_node.id).unwrap(), *alpha_view);
+    assert_eq!(*restored.evaluate(&beta_node.id).unwrap(), *beta_view);
 }

@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use thiserror::Error;
 
+mod cache;
+pub use cache::{CacheStats, EvaluationCache};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedObservation {
     pub analysis_id: AnalysisId,
@@ -35,20 +38,32 @@ pub enum EvaluationError {
     Session(#[from] SessionError),
     #[error("evaluation failed: {0}")]
     Invalid(String),
+    #[error("cache lock is poisoned")]
+    CachePoisoned,
+    #[error("cannot serialize evaluation dependencies: {0}")]
+    CacheKey(#[from] serde_json::Error),
 }
 
 pub struct Evaluator<'a> {
     graph: TransformationGraph,
+    session: &'a Session,
     selections: &'a [Selection],
     analyses: BTreeMap<AnalysisId, AnalysisStore>,
-    cache: BTreeMap<NodeId, Arc<ComputedView>>,
-    range_cache: BTreeMap<(NodeId, u64, u64), Arc<ComputedView>>,
+    cache: EvaluationCache,
 }
 
 impl<'a> Evaluator<'a> {
     pub fn new(
         session: &'a Session,
         analyses: BTreeMap<AnalysisId, AnalysisStore>,
+    ) -> Result<Self, EvaluationError> {
+        Self::with_cache(session, analyses, EvaluationCache::default())
+    }
+
+    pub fn with_cache(
+        session: &'a Session,
+        analyses: BTreeMap<AnalysisId, AnalysisStore>,
+        cache: EvaluationCache,
     ) -> Result<Self, EvaluationError> {
         session.validate()?;
         let graph = TransformationGraph::new(&session.nodes)?;
@@ -66,19 +81,80 @@ impl<'a> Evaluator<'a> {
         }
         Ok(Self {
             graph,
+            session,
             selections: &session.selections,
             analyses,
-            cache: BTreeMap::new(),
-            range_cache: BTreeMap::new(),
+            cache,
         })
     }
 
-    pub fn clear_cache(&mut self) {
-        self.cache.clear();
-        self.range_cache.clear();
+    pub fn clear_cache(&mut self) -> Result<(), EvaluationError> {
+        self.cache.clear()?;
         for store in self.analyses.values_mut() {
             store.clear_cache();
         }
+        Ok(())
+    }
+
+    fn cache_key(
+        &self,
+        target: &NodeId,
+        scope: Option<(u64, u64)>,
+    ) -> Result<Vec<u8>, EvaluationError> {
+        let mut path = Vec::new();
+        let mut current = target;
+        loop {
+            let node = self
+                .graph
+                .get(current)
+                .ok_or_else(|| EvaluationError::Invalid(format!("missing node {current}")))?;
+            let selection = operation_selection(&node.operation)
+                .map(|id| {
+                    self.selections
+                        .iter()
+                        .find(|selection| &selection.id == id)
+                        .ok_or_else(|| EvaluationError::Invalid(format!("missing selection {id}")))
+                })
+                .transpose()?;
+            let analysis = if let Transformation::Source { analysis_id, .. } = &node.operation {
+                let store = self.analyses.get(analysis_id).ok_or_else(|| {
+                    EvaluationError::Invalid(format!("missing analysis store {analysis_id}"))
+                })?;
+                let archive_identity = store.cache_identity()?;
+                let analysis = store.metadata();
+                let source = self
+                    .session
+                    .sources
+                    .iter()
+                    .find(|source| source.id == analysis.source_id)
+                    .ok_or_else(|| {
+                        EvaluationError::Invalid(format!("missing source {}", analysis.source_id))
+                    })?;
+                Some((analysis, source, archive_identity))
+            } else {
+                None
+            };
+            path.push(serde_json::to_vec(&(node, selection, analysis))?);
+            match node.inputs.first() {
+                Some(input) => current = input,
+                None => break,
+            }
+        }
+        path.reverse();
+        let mut key = b"spivac-evaluation-v1".to_vec();
+        match scope {
+            None => key.push(0),
+            Some((start, end)) => {
+                key.push(1);
+                key.extend_from_slice(&start.to_le_bytes());
+                key.extend_from_slice(&end.to_le_bytes());
+            }
+        }
+        for part in path {
+            key.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            key.extend_from_slice(&part);
+        }
+        Ok(key)
     }
 
     pub fn evaluate(&mut self, target: &NodeId) -> Result<Arc<ComputedView>, EvaluationError> {
@@ -87,10 +163,16 @@ impl<'a> Evaluator<'a> {
                 "missing target node {target}"
             )));
         }
+        let request_key = self.cache_key(target, None)?;
         let mut needed = BTreeSet::new();
+        let mut results = BTreeMap::new();
         let mut pending = vec![target.clone()];
         while let Some(id) = pending.pop() {
             if needed.insert(id.clone()) {
+                if let Some(result) = self.cache.get(&self.cache_key(&id, None)?)? {
+                    results.insert(id, result);
+                    continue;
+                }
                 let node = self
                     .graph
                     .get(&id)
@@ -101,7 +183,7 @@ impl<'a> Evaluator<'a> {
             }
         }
         for id in self.graph.topological_order()? {
-            if !needed.contains(&id) || self.cache.contains_key(&id) {
+            if !needed.contains(&id) || results.contains_key(&id) {
                 continue;
             }
             let node = self
@@ -109,6 +191,7 @@ impl<'a> Evaluator<'a> {
                 .get(&id)
                 .ok_or_else(|| EvaluationError::Invalid(format!("missing node {id}")))?
                 .clone();
+            let cache_key = self.cache_key(&id, None)?;
             let result = match &node.operation {
                 Transformation::Source { analysis_id, .. } => {
                     let store = self.analyses.get_mut(analysis_id).ok_or_else(|| {
@@ -235,19 +318,33 @@ impl<'a> Evaluator<'a> {
                     let input_id = node.inputs.first().ok_or_else(|| {
                         EvaluationError::Invalid(format!("missing input for {id}"))
                     })?;
-                    let input = self.cache.get(input_id).ok_or_else(|| {
+                    let input = results.get(input_id).ok_or_else(|| {
                         EvaluationError::Invalid(format!("missing evaluated input {input_id}"))
                     })?;
                     if !node.enabled {
                         (**input).clone()
                     } else {
-                        self.apply(input_id, input, &node.operation)?
+                        self.apply(input_id, input, &node.operation, true)?
                     }
                 }
             };
-            self.cache.insert(id, Arc::new(result));
+            let result = Arc::new(result);
+            if self.cache_key(&id, None)? != cache_key
+                || self.cache_key(target, None)? != request_key
+            {
+                return Err(EvaluationError::Invalid(
+                    "analysis archive changed during evaluation".into(),
+                ));
+            }
+            self.cache.insert(cache_key, Arc::clone(&result))?;
+            results.insert(id, result);
         }
-        self.cache
+        if self.cache_key(target, None)? != request_key {
+            return Err(EvaluationError::Invalid(
+                "analysis archive changed during evaluation".into(),
+            ));
+        }
+        results
             .get(target)
             .cloned()
             .ok_or_else(|| EvaluationError::Invalid(format!("target {target} was not evaluated")))
@@ -292,9 +389,10 @@ impl<'a> Evaluator<'a> {
         if start > end || end > count {
             return Err(EvaluationError::Invalid("invalid frame range".into()));
         }
-        let key = (target.clone(), start, end);
-        if let Some(result) = self.range_cache.get(&key) {
-            return Ok(Arc::clone(result));
+        let scope = Some((start, end));
+        let key = self.cache_key(target, scope)?;
+        if let Some(result) = self.cache.get(&key)? {
+            return Ok(result);
         }
         let mut path = Vec::new();
         let mut current = target;
@@ -313,42 +411,17 @@ impl<'a> Evaluator<'a> {
                 .ok_or_else(|| EvaluationError::Invalid(format!("missing input for {current}")))?;
         }
         path.reverse();
-        // Captured members must resolve across the complete input, not just this range.
-        let needs_full = path.iter().filter(|node| node.enabled).any(|node| {
-            let selection_id = match &node.operation {
-                Transformation::Transpose { selection_id, .. }
-                | Transformation::Gain { selection_id, .. }
-                | Transformation::Quantize { selection_id, .. } => selection_id.as_ref(),
-                Transformation::Filter { selection_id, .. }
-                | Transformation::SetFrequency { selection_id, .. }
-                | Transformation::SetAmplitude { selection_id, .. } => Some(selection_id),
-                _ => None,
-            };
-            selection_id
-                .and_then(|id| self.selections.iter().find(|selection| &selection.id == id))
-                .is_some_and(|selection| {
-                    matches!(selection.definition, SelectionDefinition::Captured { .. })
-                })
-        });
-        if needs_full {
-            let full = self.evaluate(target)?;
-            let result = Arc::new(ComputedView {
-                kind: full.kind,
-                frames: full
-                    .frames
-                    .iter()
-                    .filter(|frame| frame.frame_index >= start && frame.frame_index < end)
-                    .cloned()
-                    .collect(),
-            });
-            self.range_cache.insert(key, Arc::clone(&result));
-            return Ok(result);
-        }
-        for node in path {
-            let node_key = (node.id.clone(), start, end);
-            if self.range_cache.contains_key(&node_key) {
-                continue;
+        let mut results = BTreeMap::new();
+        let mut offset = 0;
+        for (index, node) in path.iter().enumerate().rev() {
+            if let Some(result) = self.cache.get(&self.cache_key(&node.id, scope)?)? {
+                results.insert(node.id.clone(), result);
+                offset = index + 1;
+                break;
             }
+        }
+        for node in path.into_iter().skip(offset) {
+            let node_key = self.cache_key(&node.id, scope)?;
             let result = match &node.operation {
                 Transformation::Source { analysis_id, .. } => {
                     let store = self.analyses.get_mut(analysis_id).ok_or_else(|| {
@@ -409,21 +482,42 @@ impl<'a> Evaluator<'a> {
                         .inputs
                         .first()
                         .ok_or_else(|| EvaluationError::Invalid("missing input".into()))?;
-                    let input = self
-                        .range_cache
-                        .get(&(input_id.clone(), start, end))
-                        .ok_or_else(|| EvaluationError::Invalid("missing scoped input".into()))?;
+                    let input =
+                        Arc::clone(results.get(input_id).ok_or_else(|| {
+                            EvaluationError::Invalid("missing scoped input".into())
+                        })?);
                     if node.enabled {
-                        self.apply(input_id, input, &node.operation)?
+                        if let Some(selection_id) = operation_selection(&node.operation) {
+                            let selection = self
+                                .selections
+                                .iter()
+                                .find(|selection| &selection.id == selection_id)
+                                .ok_or_else(|| {
+                                    EvaluationError::Invalid(format!(
+                                        "missing selection {selection_id}"
+                                    ))
+                                })?
+                                .clone();
+                            self.validate_scoped_members(input_id, &input, &selection)?;
+                        }
+                        self.apply(input_id, &input, &node.operation, false)?
                     } else {
-                        (**input).clone()
+                        (*input).clone()
                     }
                 }
             };
-            self.range_cache.insert(node_key, Arc::new(result));
+            let result = Arc::new(result);
+            if self.cache_key(&node.id, scope)? != node_key || self.cache_key(target, scope)? != key
+            {
+                return Err(EvaluationError::Invalid(
+                    "analysis archive changed during evaluation".into(),
+                ));
+            }
+            self.cache.insert(node_key, Arc::clone(&result))?;
+            results.insert(node.id, result);
         }
-        self.range_cache
-            .get(&key)
+        results
+            .get(target)
             .cloned()
             .ok_or_else(|| EvaluationError::Invalid("missing scoped result".into()))
     }
@@ -433,16 +527,9 @@ impl<'a> Evaluator<'a> {
         input_id: &NodeId,
         input: &ComputedView,
         operation: &Transformation,
+        validate_members: bool,
     ) -> Result<ComputedView, EvaluationError> {
-        let selection_id = match operation {
-            Transformation::Transpose { selection_id, .. }
-            | Transformation::Gain { selection_id, .. }
-            | Transformation::Quantize { selection_id, .. } => selection_id.as_ref(),
-            Transformation::Filter { selection_id, .. }
-            | Transformation::SetFrequency { selection_id, .. }
-            | Transformation::SetAmplitude { selection_id, .. } => Some(selection_id),
-            _ => return Err(EvaluationError::Invalid("unexpected operation".into())),
-        };
+        let selection_id = operation_selection(operation);
         let selection = selection_id
             .map(|id| {
                 self.selections
@@ -469,12 +556,14 @@ impl<'a> Evaluator<'a> {
             }
             if let SelectionDefinition::Captured { members, .. } = &selection.definition {
                 for member in members {
-                    if !input.frames.iter().any(|frame| {
-                        frame
-                            .observations
-                            .iter()
-                            .any(|observation| matches_member(member, observation))
-                    }) {
+                    if validate_members
+                        && !input.frames.iter().any(|frame| {
+                            frame
+                                .observations
+                                .iter()
+                                .any(|observation| matches_member(member, observation))
+                        })
+                    {
                         return Err(EvaluationError::Invalid(format!(
                             "selection {} has an unresolved member",
                             selection.id
@@ -550,6 +639,83 @@ impl<'a> Evaluator<'a> {
             }
         }
         Ok(result)
+    }
+
+    fn validate_scoped_members(
+        &mut self,
+        input_id: &NodeId,
+        input: &ComputedView,
+        selection: &Selection,
+    ) -> Result<(), EvaluationError> {
+        let SelectionDefinition::Captured { members, .. } = &selection.definition else {
+            return Ok(());
+        };
+        let mut missing: Vec<_> = members
+            .iter()
+            .filter(|member| {
+                !input.frames.iter().any(|frame| {
+                    frame
+                        .observations
+                        .iter()
+                        .any(|observation| matches_member(member, observation))
+                })
+            })
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut current = input_id;
+        let chunks = loop {
+            let node = self
+                .graph
+                .get(current)
+                .ok_or_else(|| EvaluationError::Invalid(format!("missing node {current}")))?;
+            if let Transformation::Source { analysis_id, .. } = &node.operation {
+                let store = self.analyses.get(analysis_id).ok_or_else(|| {
+                    EvaluationError::Invalid(format!("missing analysis store {analysis_id}"))
+                })?;
+                break store
+                    .metadata()
+                    .chunks
+                    .iter()
+                    .map(|chunk| (chunk.first_frame, chunk.first_frame + chunk.frame_count))
+                    .collect::<Vec<_>>();
+            }
+            current = node
+                .inputs
+                .first()
+                .ok_or_else(|| EvaluationError::Invalid(format!("missing input for {current}")))?;
+        };
+        for (start, end) in chunks {
+            let view = self.evaluate_frames(input_id, start, end)?;
+            missing.retain(|member| {
+                !view.frames.iter().any(|frame| {
+                    frame
+                        .observations
+                        .iter()
+                        .any(|observation| matches_member(member, observation))
+                })
+            });
+            if missing.is_empty() {
+                return Ok(());
+            }
+        }
+        Err(EvaluationError::Invalid(format!(
+            "selection {} has an unresolved member",
+            selection.id
+        )))
+    }
+}
+
+fn operation_selection(operation: &Transformation) -> Option<&SelectionId> {
+    match operation {
+        Transformation::Transpose { selection_id, .. }
+        | Transformation::Gain { selection_id, .. }
+        | Transformation::Quantize { selection_id, .. } => selection_id.as_ref(),
+        Transformation::Filter { selection_id, .. }
+        | Transformation::SetFrequency { selection_id, .. }
+        | Transformation::SetAmplitude { selection_id, .. } => Some(selection_id),
+        Transformation::Source { .. } | Transformation::Freeze { .. } => None,
     }
 }
 

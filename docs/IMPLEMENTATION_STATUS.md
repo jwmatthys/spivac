@@ -1,79 +1,113 @@
 # Core implementation status
 
-## Status: incomplete
+## Status: foundation in progress
 
-The Rust core has an initial implementation and passes its current core-only
-tests. It is not yet a complete implementation of the accepted architecture
-or the requested test plan. It should not be treated as ready for UI
-integration.
+The core supports saved analyses, transformation evaluation, non-destructive
+workspace history and branch round trips without an analysis engine. The
+current tests exercise the requested end-to-end flow locally, but the
+accepted session and caching specifications have not yet been completely
+verified or implemented. Do not start analysis-engine work on the strength
+of these tests alone.
 
-## Modules
+## Implemented
 
 | Module | Current implementation |
 | --- | --- |
-| `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command, and playback records. |
-| `session` | Format 1.0 manifest parsing and validation, ZIP save/load, duplicate JSON-key rejection, asset length/SHA-256 verification during save, and multi-chunk round trips. Nested extension fields are preserved in the tested cases. |
-| `analysis` | On-demand JSONL chunk loading and verification; frame, observation and track lookup; explicit full-analysis verification. |
-| `graph` | DAG construction, topological ordering, node and selection-reference validation, and cycle detection. |
-| `workspace` | Transient interaction state and validated, atomic workspace commits, undo, redo, and transactions that append immutable project objects. |
-| `evaluation` | Initial source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation, with captured and live selections, scoped temporal frame evaluation and evaluator-local memoization. |
-| `tests/core_integration.rs` | Persistence and evaluation without the source audio, track/observation lookup, and branch/redo history round trips. |
+| `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command and playback records. |
+| `session` | Format 1.0 manifest validation, atomic ZIP save/load, duplicate JSON-key rejection, lazy SHA-256 verification, multi-chunk round trips and tested extension preservation. Missing archive assets include their paths in errors. |
+| `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; explicit full-analysis integrity verification. |
+| `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
+| `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
+| `evaluation` | Source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation; scoped temporal frames; captured and live selections; shareable disposable result cache. |
+| `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
-Analysis tracks are treated as inferred continuity, not voices or instruments.
-No new analysis, FFT, playback, or UI implementation is included.
+Analysis tracks are inferred continuity, not voices or instruments. No new
+analysis, FFT, playback, spectrogram or UI implementation is included.
+
+## Evaluation and caching
+
+`Evaluator::evaluate_frames` requests overlapping chunks for frame-local
+operations. Freeze requests its resolved frame and neighbors, extending the
+search across equal timestamps. Captured selections first resolve against
+the requested input; missing members are searched incrementally in upstream
+chunks rather than materializing the complete timeline. A missing member can
+still require reading every chunk. A whole-view request intentionally returns
+the entire materialized view. Scoped reads validate the chunks they touch;
+cross-chunk ordering and analysis-wide observation uniqueness require
+`AnalysisStore::verify_all()`.
+
+`EvaluationCache` can be shared by evaluators using `with_cache`. Keys include
+the evaluator version, exact scope, ordered node path, referenced selection
+definitions, analysis metadata, source provenance and archive identity
+(canonical path, size and modification time). Key equality compares the
+complete encoded key, not just a hash. New dependencies use new keys;
+old branch and undo results remain reusable until eviction. Results are
+published only after successful evaluation; cache misses and eviction never
+start analysis. The LRU has a configurable **estimated** byte budget
+(64 MiB by default); its estimates are not a process-wide memory limit.
+Caller-held views remain alive after eviction.
 
 ## Verification
 
-Core-only tests:
-
 ```sh
 cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
+cargo clippy --manifest-path src-tauri/Cargo.toml --no-default-features --all-targets -- -D warnings
 ```
 
-Result: **42 passed**: 3 domain, 12 session, 5 graph, 5 workspace,
-13 evaluation, and 4 integration tests. This is below the requested minimums
-of 50 domain, 50 session, 50 evaluation and 25 integration tests. No
-coverage percentage has been measured.
+Local Linux results: **105 tests passed**, with one manual measurement test
+ignored by default: 3 domain, 45 session, 15 graph, 10 workspace,
+27 evaluation and 5 integration tests. Coverage percentage has not been
+measured. Cross-platform numerical equivalence and the complete session
+conformance matrix have not been independently verified.
 
-Core-only Clippy passes with `--all-targets -- -D warnings`. The default
-desktop build has not been verified: the attempted build reported missing
-`glib-2.0` development libraries in this environment. The default feature
-still enables the desktop dependencies; `--no-default-features` tests only
-the new core.
+The reader limits the manifest and each uncompressed analysis chunk to
+64 MiB and the archive to 100,000 entries. Save rejects an asset that
+exceeds its declared size before writing it completely. These are
+implementation limits, not format limits: larger otherwise-valid projects
+are rejected explicitly.
 
-## Remaining work and unresolved questions
+## Performance observation
 
-1. Complete and independently test format 1.0 conformance: required fields,
-   extension preservation across all supported structures, references,
-   corruption cases, linked sources, resource limits and multi-chunk
-   invariants. Passing the documented example is not full conformance.
-2. Complete bounded, scoped lazy evaluation. `evaluate_frames` requests only
-   overlapping chunks for frame-local paths; freeze requests the resolved
-   frame and its neighbors, extending the search for equal timestamps.
-   Captured selections currently fall back to whole-input evaluation. Full
-   evaluation still verifies and materializes all frames; both full and
-   scoped intermediate views are retained without a memory budget.
-   Scoped reads validate the chunks they touch, but full cross-chunk
-   integrity requires `verify_all()`. Additional boundary and selection
-   equivalence tests are needed.
-3. Implement bounded, dependency-aware cache reuse and invalidation across
-   immutable revisions and branches. The existing cache is local to one
-   evaluator and is not the specified cross-revision cache.
-4. Expand meaningful tests to the requested minimums, including diverse
-   multi-chunk corruption cases, selection and transformation edge cases,
-   transaction failure, branch switching, comparison slots, undo/redo and
-   save/reload. Measure coverage separately and add the requested cache
-   benchmarks; no performance benchmarks have been run.
-5. Verify the default desktop build and cross-platform behavior on machines
-   with the native Tauri prerequisites installed.
+Run the small manual measurement with:
 
-The existing core never reanalyzes audio on a cache miss. Cache eviction
-therefore remains distinct from durable analysis storage, but performance
-and memory behavior have not been profiled.
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --no-default-features \
+  measure_warm_and_uncached_frozen_evaluation -- --ignored --nocapture
+```
+
+On this Linux machine, in a debug build using the one-frame documented
+fixture, 500 warm evaluations took approximately 430 ms versus 1.19 s with
+a zero-byte cache; the warm run reported 500 hits and approximately 6.0 KiB
+of estimated cached entries. This is a small, single run, not a
+representative large-session benchmark or latency guarantee.
+
+## Remaining work and risks
+
+1. Complete independent format 1.0 conformance checks, especially URI/source
+   access and relink reporting, exhaustive extensions and required fields,
+   corrupt multi-chunk combinations, and resource exhaustion. Lazy loading
+   does not verify unread chunk contents at session open.
+2. The cache uses a linear LRU lookup and reserializes dependency paths on
+   requests. It does not deduplicate concurrent in-flight jobs, cancel stale
+   work, enforce worker backpressure or account for all allocations held by
+   active callers. `AnalysisStore`'s public chunk cache is not independently
+   budgeted. Large chunks, whole-view evaluation and long graph paths still
+   need representative profiling and stronger memory controls.
+3. Cached results assume that verified analysis assets remain immutable.
+   Archive replacement or ordinary modification changes the cache key, but
+   file metadata is not cryptographic proof: an in-place change preserving
+   size and modification time can evade detection on a cache hit. Chunks are
+   rehashed when loaded, not on every cached evaluation.
+4. Expand multi-layer, live-selection, large-manifest and multi-platform
+   integration tests. Establish and verify a floating-point compatibility
+   policy; bit-identical results across architectures are not guaranteed.
+   Coverage has not been measured.
+5. Cache-hit/miss and scoped workloads need release-build, realistic
+   large-analysis benchmarks. The current measurement only demonstrates
+   behavior on a tiny fixture.
 
 ## Recommended next phase
 
-Finish and validate this core foundation first, especially session
-conformance, lazy graph evaluation and the required tests. Only then proceed
-to the previously approved analysis and UI phases; Hungarian partial tracking
-remains part of the future analysis pipeline.
+Finish these core validation and scalability gaps before implementing the
+analysis engine. Hungarian tracking remains a future analysis capability;
+its tracks represent inferred continuity, not musical objects.

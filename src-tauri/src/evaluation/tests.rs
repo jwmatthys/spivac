@@ -177,7 +177,7 @@ fn scoped_temporal_result_matches_full_evaluation_and_is_cached() {
         .is_empty());
     let full = evaluator.evaluate(&node_id).expect("full");
     assert_eq!(scoped.frames, full.frames[1..2]);
-    evaluator.clear_cache();
+    evaluator.clear_cache().expect("clear cache");
     let recomputed = evaluator
         .evaluate_frames(&node_id, 1, 2)
         .expect("recompute");
@@ -381,4 +381,474 @@ fn freeze_resolves_across_duplicate_timestamps() {
             "request {time}"
         );
     }
+}
+
+#[test]
+fn scoped_captured_selection_resolves_members_outside_requested_frame() {
+    let (mut session, assets) = crate::session::tests::two_chunks();
+    session.selections[0].anchor_node_id = NodeId::new("node_source").unwrap();
+    let target = NodeId::new("temporal_gain").unwrap();
+    session.nodes.push(TransformationNode {
+        id: target.clone(),
+        kind_version: 1,
+        inputs: vec![NodeId::new("node_source").unwrap()],
+        enabled: true,
+        output_kind: MaterialKind::Temporal,
+        operation: Transformation::Gain {
+            multiplier: 0.5,
+            selection_id: Some(session.selections[0].id.clone()),
+            extensions: Extensions::new(),
+        },
+        extensions: Extensions::new(),
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("captured.spivac");
+    save(&path, &session, &assets).unwrap();
+    let loaded = LoadedSession::open(path).unwrap();
+    let analysis_id = session.analyses[0].id.clone();
+    let stores = BTreeMap::from([(
+        analysis_id.clone(),
+        loaded.analysis_store(&analysis_id).unwrap(),
+    )]);
+    let mut evaluator = Evaluator::new(&session, stores).unwrap();
+    let scoped = evaluator.evaluate_frames(&target, 1, 2).unwrap();
+    assert_eq!(
+        scoped.frames,
+        evaluator.evaluate(&target).unwrap().frames[1..2]
+    );
+    assert_eq!(scoped.frames[0].observations[0].observation.amplitude, 0.5);
+}
+
+#[test]
+fn scoped_captured_selection_rejects_missing_member() {
+    let (mut session, assets) = crate::session::tests::two_chunks();
+    session.selections[0].anchor_node_id = NodeId::new("node_source").unwrap();
+    if let SelectionDefinition::Captured { members, .. } = &mut session.selections[0].definition {
+        members[0] = ElementRef::Observation {
+            analysis_id: AnalysisId::new("an1").unwrap(),
+            observation_id: ObservationId::new("missing").unwrap(),
+            extensions: Extensions::new(),
+        };
+    }
+    let target = NodeId::new("temporal_gain").unwrap();
+    session.nodes.push(TransformationNode {
+        id: target.clone(),
+        kind_version: 1,
+        inputs: vec![NodeId::new("node_source").unwrap()],
+        enabled: true,
+        output_kind: MaterialKind::Temporal,
+        operation: Transformation::Gain {
+            multiplier: 0.5,
+            selection_id: Some(session.selections[0].id.clone()),
+            extensions: Extensions::new(),
+        },
+        extensions: Extensions::new(),
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("missing-member.spivac");
+    save(&path, &session, &assets).unwrap();
+    let loaded = LoadedSession::open(path).unwrap();
+    let analysis_id = session.analyses[0].id.clone();
+    let stores = BTreeMap::from([(
+        analysis_id.clone(),
+        loaded.analysis_store(&analysis_id).unwrap(),
+    )]);
+    let mut evaluator = Evaluator::new(&session, stores).unwrap();
+    let error = evaluator.evaluate_frames(&target, 1, 2).unwrap_err();
+    assert!(error.to_string().contains("unresolved member"), "{error}");
+}
+
+#[test]
+fn shared_cache_reuses_unchanged_ancestors_across_revisions() {
+    let (directory, session) = example();
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let analysis_id = session.analyses[0].id.clone();
+    let stores = || {
+        BTreeMap::from([(
+            analysis_id.clone(),
+            loaded.analysis_store(&analysis_id).unwrap(),
+        )])
+    };
+    let cache = EvaluationCache::default();
+    let freeze = NodeId::new("node_freeze").unwrap();
+    let mut first = Evaluator::with_cache(&session, stores(), cache.clone()).unwrap();
+    let original = first.evaluate(&freeze).unwrap();
+    let mut revision = session.clone();
+    let mut node = revision.nodes[2].clone();
+    node.id = NodeId::new("alternative").unwrap();
+    if let Transformation::Transpose { amount, .. } = &mut node.operation {
+        *amount = 12.0;
+    }
+    revision.nodes.push(node);
+    let mut second = Evaluator::with_cache(&revision, stores(), cache.clone()).unwrap();
+    assert!(Arc::ptr_eq(&original, &second.evaluate(&freeze).unwrap()));
+    assert!(
+        (frequency(
+            &second
+                .evaluate(&NodeId::new("alternative").unwrap())
+                .unwrap()
+        ) - 880.0)
+            .abs()
+            < 1e-10
+    );
+    assert!(cache.stats().unwrap().hits > 0);
+}
+
+#[test]
+fn shared_cache_invalidates_changed_node_dependencies() {
+    let (directory, session) = example();
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let analysis_id = session.analyses[0].id.clone();
+    let stores = || {
+        BTreeMap::from([(
+            analysis_id.clone(),
+            loaded.analysis_store(&analysis_id).unwrap(),
+        )])
+    };
+    let cache = EvaluationCache::default();
+    let target = NodeId::new("node_transpose").unwrap();
+    let mut first = Evaluator::with_cache(&session, stores(), cache.clone()).unwrap();
+    let original = first.evaluate(&target).unwrap();
+    let mut changed = session.clone();
+    if let Transformation::Transpose { amount, .. } = &mut changed.nodes[2].operation {
+        *amount = 12.0;
+    }
+    let mut second = Evaluator::with_cache(&changed, stores(), cache).unwrap();
+    let new = second.evaluate(&target).unwrap();
+    assert!(!Arc::ptr_eq(&original, &new));
+    assert!((frequency(&new) - 880.0).abs() < 1e-10);
+}
+
+#[test]
+fn zero_budget_cache_recomputes_without_changing_results() {
+    let (directory, session) = example();
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let analysis_id = session.analyses[0].id.clone();
+    let stores = BTreeMap::from([(
+        analysis_id.clone(),
+        loaded.analysis_store(&analysis_id).unwrap(),
+    )]);
+    let cache = EvaluationCache::new(0);
+    let mut evaluator = Evaluator::with_cache(&session, stores, cache.clone()).unwrap();
+    let id = NodeId::new("node_transpose").unwrap();
+    let first = evaluator.evaluate(&id).unwrap();
+    let second = evaluator.evaluate(&id).unwrap();
+    assert_eq!(first, second);
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(cache.stats().unwrap().entries, 0);
+}
+
+#[test]
+fn shared_cache_invalidates_changed_selection() {
+    let (directory, session) = example();
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let id = session.analyses[0].id.clone();
+    let stores = || BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let cache = EvaluationCache::default();
+    let target = NodeId::new("node_transpose").unwrap();
+    let mut evaluator = Evaluator::with_cache(&session, stores(), cache.clone()).unwrap();
+    let old = evaluator.evaluate(&target).unwrap();
+    let mut changed = session.clone();
+    if let SelectionDefinition::Captured { members, .. } = &mut changed.selections[0].definition {
+        members.clear();
+    }
+    let mut evaluator = Evaluator::with_cache(&changed, stores(), cache).unwrap();
+    let result = evaluator.evaluate(&target).unwrap();
+    assert_eq!(frequency(&result), 440.0);
+    assert!(!Arc::ptr_eq(&old, &result));
+}
+
+#[test]
+fn shared_cache_invalidates_changed_analysis_content() {
+    let (session, assets) = crate::session::tests::example();
+    let directory = tempfile::tempdir().unwrap();
+    let first_path = directory.path().join("first.spivac");
+    save(&first_path, &session, &assets).unwrap();
+    let first = LoadedSession::open(first_path).unwrap();
+    let cache = EvaluationCache::default();
+    let id = session.analyses[0].id.clone();
+    let target = NodeId::new("node_freeze").unwrap();
+    let stores = BTreeMap::from([(id.clone(), first.analysis_store(&id).unwrap())]);
+    let original = Evaluator::with_cache(&session, stores, cache.clone())
+        .unwrap()
+        .evaluate(&target)
+        .unwrap();
+
+    let mut changed = session.clone();
+    let mut assets = assets;
+    let path = changed.analyses[0].chunks[0].path.clone();
+    let mut frame: AnalysisFrame = serde_json::from_slice(&assets[&path]).unwrap();
+    frame.observations[0].frequency_hz = 660.0;
+    let mut bytes = serde_json::to_vec(&frame).unwrap();
+    bytes.push(b'\n');
+    changed.analyses[0].chunks[0].sha256 = format!("{:x}", Sha256::digest(&bytes));
+    changed.analyses[0].chunks[0].byte_length = bytes.len() as u64;
+    assets.insert(path, bytes);
+    let second_path = directory.path().join("second.spivac");
+    save(&second_path, &changed, &assets).unwrap();
+    let second = LoadedSession::open(second_path).unwrap();
+    let stores = BTreeMap::from([(id.clone(), second.analysis_store(&id).unwrap())]);
+    let updated = Evaluator::with_cache(&changed, stores, cache)
+        .unwrap()
+        .evaluate(&target)
+        .unwrap();
+    assert_eq!(frequency(&updated), 660.0);
+    assert!(!Arc::ptr_eq(&original, &updated));
+}
+
+#[test]
+fn cache_hit_does_not_hide_missing_analysis_store() {
+    let (directory, session) = example();
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let id = session.analyses[0].id.clone();
+    let cache = EvaluationCache::default();
+    let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let target = NodeId::new("node_freeze").unwrap();
+    Evaluator::with_cache(&session, stores, cache.clone())
+        .unwrap()
+        .evaluate(&target)
+        .unwrap();
+    let mut missing = Evaluator::with_cache(&session, BTreeMap::new(), cache).unwrap();
+    assert!(missing
+        .evaluate(&target)
+        .unwrap_err()
+        .to_string()
+        .contains("missing analysis store"));
+}
+
+#[test]
+fn cache_hit_does_not_hide_missing_analysis_archive() {
+    let (directory, session) = example();
+    let path = directory.path().join("input.spivac");
+    let loaded = LoadedSession::open(&path).unwrap();
+    let id = session.analyses[0].id.clone();
+    let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let target = NodeId::new("node_freeze").unwrap();
+    let mut evaluator = Evaluator::new(&session, stores).unwrap();
+    evaluator.evaluate(&target).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(matches!(
+        evaluator.evaluate(&target),
+        Err(EvaluationError::Analysis(AnalysisError::Io(_)))
+    ));
+}
+
+#[test]
+fn cache_misses_after_archive_is_replaced_with_corrupt_data() {
+    let (directory, session) = example();
+    let path = directory.path().join("input.spivac");
+    let loaded = LoadedSession::open(&path).unwrap();
+    let id = session.analyses[0].id.clone();
+    let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let target = NodeId::new("node_freeze").unwrap();
+    let mut evaluator = Evaluator::new(&session, stores).unwrap();
+    evaluator.evaluate(&target).unwrap();
+    let (_, mut assets) = crate::session::tests::example();
+    assets.get_mut("analyses/an1/chunk-0.jsonl").unwrap()[0] = b'X';
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    writer.start_file("manifest.json", options).unwrap();
+    serde_json::to_writer(&mut writer, &session).unwrap();
+    for (name, data) in assets {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(&data).unwrap();
+    }
+    writer.start_file("extra", options).unwrap();
+    writer.write_all(b"changed archive").unwrap();
+    writer.finish().unwrap();
+    assert!(matches!(
+        evaluator.evaluate(&target),
+        Err(EvaluationError::Analysis(_))
+    ));
+}
+
+#[test]
+fn evicted_views_remain_usable_and_recompute_identically() {
+    let (directory, session) = example();
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let id = session.analyses[0].id.clone();
+    let stores = || BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let warmup = EvaluationCache::default();
+    let freeze = NodeId::new("node_freeze").unwrap();
+    Evaluator::with_cache(&session, stores(), warmup.clone())
+        .unwrap()
+        .evaluate(&freeze)
+        .unwrap();
+    let budget = warmup.stats().unwrap().estimated_bytes;
+    let cache = EvaluationCache::new(budget);
+    let mut evaluator = Evaluator::with_cache(&session, stores(), cache.clone()).unwrap();
+    let pinned = evaluator.evaluate(&freeze).unwrap();
+    let transformed = evaluator
+        .evaluate(&NodeId::new("node_transpose").unwrap())
+        .unwrap();
+    assert!(cache.stats().unwrap().evictions > 0);
+    assert!(cache.stats().unwrap().estimated_bytes <= budget);
+    assert_eq!(frequency(&pinned), 440.0);
+    cache.clear().unwrap();
+    assert_eq!(
+        *evaluator
+            .evaluate(&NodeId::new("node_transpose").unwrap())
+            .unwrap(),
+        *transformed
+    );
+}
+
+#[test]
+fn scoped_captured_selection_does_not_read_unneeded_chunk() {
+    let (mut session, mut assets) = crate::session::tests::two_chunks();
+    session.selections[0].anchor_node_id = NodeId::new("node_source").unwrap();
+    let target = NodeId::new("temporal_gain").unwrap();
+    session.nodes.push(TransformationNode {
+        id: target.clone(),
+        kind_version: 1,
+        inputs: vec![NodeId::new("node_source").unwrap()],
+        enabled: true,
+        output_kind: MaterialKind::Temporal,
+        operation: Transformation::Gain {
+            multiplier: 0.5,
+            selection_id: Some(session.selections[0].id.clone()),
+            extensions: Extensions::new(),
+        },
+        extensions: Extensions::new(),
+    });
+    assets.get_mut("analyses/an1/chunk-1.jsonl").unwrap()[0] = b'X';
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("corrupt.spivac");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    writer.start_file("manifest.json", options).unwrap();
+    serde_json::to_writer(&mut writer, &session).unwrap();
+    for (name, data) in assets {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(&data).unwrap();
+    }
+    writer.finish().unwrap();
+    let loaded = LoadedSession::open(path).unwrap();
+    let id = session.analyses[0].id.clone();
+    let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let mut evaluator = Evaluator::new(&session, stores).unwrap();
+    assert_eq!(
+        evaluator.evaluate_frames(&target, 0, 1).unwrap().frames[0].observations[0]
+            .observation
+            .amplitude,
+        0.25
+    );
+    assert!(evaluator.evaluate_frames(&target, 1, 2).is_err());
+}
+
+#[test]
+fn changing_upstream_node_invalidates_cached_descendants() {
+    let (directory, mut session) = example();
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let target = NodeId::new("downstream_gain").unwrap();
+    session.nodes.push(TransformationNode {
+        id: target.clone(),
+        kind_version: 1,
+        inputs: vec![NodeId::new("node_transpose").unwrap()],
+        enabled: true,
+        output_kind: MaterialKind::Static,
+        operation: Transformation::Gain {
+            multiplier: 0.5,
+            selection_id: None,
+            extensions: Extensions::new(),
+        },
+        extensions: Extensions::new(),
+    });
+    let id = session.analyses[0].id.clone();
+    let stores = || BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let cache = EvaluationCache::default();
+    let original = Evaluator::with_cache(&session, stores(), cache.clone())
+        .unwrap()
+        .evaluate(&target)
+        .unwrap();
+    let mut changed = session.clone();
+    changed.nodes[2].enabled = false;
+    let unchanged = Evaluator::with_cache(&changed, stores(), cache)
+        .unwrap()
+        .evaluate(&target)
+        .unwrap();
+    assert_eq!(frequency(&unchanged), 440.0);
+    assert!(!Arc::ptr_eq(&original, &unchanged));
+}
+
+#[test]
+fn transpose_variants_share_quantized_and_frozen_ancestors() {
+    let (directory, mut session) = example();
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let quantize_id = NodeId::new("quantize").unwrap();
+    session.nodes.push(TransformationNode {
+        id: quantize_id.clone(),
+        kind_version: 1,
+        inputs: vec![NodeId::new("node_freeze").unwrap()],
+        enabled: true,
+        output_kind: MaterialKind::Static,
+        operation: Transformation::Quantize {
+            base_hz: 440.0,
+            period_ratio: 2.0,
+            degrees_cents: vec![0.0, 100.0],
+            tie: TieRule::Lower,
+            selection_id: None,
+            extensions: Extensions::new(),
+        },
+        extensions: Extensions::new(),
+    });
+    for (name, amount) in [("alpha", 12.0), ("beta", -12.0)] {
+        session.nodes.push(TransformationNode {
+            id: NodeId::new(name).unwrap(),
+            kind_version: 1,
+            inputs: vec![quantize_id.clone()],
+            enabled: true,
+            output_kind: MaterialKind::Static,
+            operation: Transformation::Transpose {
+                unit: TransposeUnit::Semitones,
+                amount,
+                selection_id: None,
+                extensions: Extensions::new(),
+            },
+            extensions: Extensions::new(),
+        });
+    }
+    let id = session.analyses[0].id.clone();
+    let stores = BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let cache = EvaluationCache::default();
+    let mut evaluator = Evaluator::with_cache(&session, stores, cache.clone()).unwrap();
+    let alpha = evaluator.evaluate(&NodeId::new("alpha").unwrap()).unwrap();
+    let quantized = evaluator.evaluate(&quantize_id).unwrap();
+    let hits = cache.stats().unwrap().hits;
+    let beta = evaluator.evaluate(&NodeId::new("beta").unwrap()).unwrap();
+    assert!(cache.stats().unwrap().hits > hits);
+    assert!(Arc::ptr_eq(
+        &quantized,
+        &evaluator.evaluate(&quantize_id).unwrap()
+    ));
+    assert!((frequency(&alpha) - 880.0).abs() < 1e-10);
+    assert!((frequency(&beta) - 220.0).abs() < 1e-10);
+}
+
+#[test]
+#[ignore = "manual cache performance measurement"]
+fn measure_warm_and_uncached_frozen_evaluation() {
+    let (directory, session) = example();
+    let loaded = LoadedSession::open(directory.path().join("input.spivac")).unwrap();
+    let id = session.analyses[0].id.clone();
+    let stores = || BTreeMap::from([(id.clone(), loaded.analysis_store(&id).unwrap())]);
+    let target = NodeId::new("node_transpose").unwrap();
+    let cache = EvaluationCache::default();
+    let mut warm = Evaluator::with_cache(&session, stores(), cache.clone()).unwrap();
+    warm.evaluate(&target).unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..500 {
+        std::hint::black_box(warm.evaluate(&target).unwrap());
+    }
+    let warm_elapsed = started.elapsed();
+    let mut cold = Evaluator::with_cache(&session, stores(), EvaluationCache::new(0)).unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..500 {
+        std::hint::black_box(cold.evaluate(&target).unwrap());
+    }
+    println!(
+        "500 warm evaluations: {warm_elapsed:?}; 500 uncached: {:?}; cache: {:?}",
+        started.elapsed(),
+        cache.stats().unwrap()
+    );
 }

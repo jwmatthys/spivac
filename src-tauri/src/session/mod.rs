@@ -12,6 +12,9 @@ use std::sync::Arc;
 use thiserror::Error;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
+pub(crate) const MAX_ANALYSIS_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+
 #[derive(Debug, Error)]
 pub enum SessionError {
     #[error("invalid session: {0}")]
@@ -144,6 +147,7 @@ impl Validate for Session {
                 if chunk.first_frame != next
                     || chunk.frame_count == 0
                     || !valid_integer(chunk.byte_length)
+                    || chunk.byte_length > MAX_ANALYSIS_CHUNK_BYTES
                     || !valid_sha256(&chunk.sha256)
                     || !valid_entry_path(&chunk.path)
                     || !chunk
@@ -151,7 +155,10 @@ impl Validate for Session {
                         .starts_with(&format!("analyses/{}/", analysis.id))
                     || !asset_paths.insert(chunk.path.clone())
                 {
-                    return Err(invalid(format!("invalid chunk {}", chunk.path)));
+                    return Err(invalid(format!(
+                        "invalid chunk {} (maximum size is {MAX_ANALYSIS_CHUNK_BYTES} bytes)",
+                        chunk.path
+                    )));
                 }
                 next = next
                     .checked_add(chunk.frame_count)
@@ -548,6 +555,11 @@ impl LoadedSession {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SessionError> {
         let path = path.as_ref();
         let mut archive = ZipArchive::new(File::open(path)?)?;
+        if archive.len() > MAX_ARCHIVE_ENTRIES {
+            return Err(invalid(format!(
+                "archive exceeds {MAX_ARCHIVE_ENTRIES} entries"
+            )));
+        }
         let mut names = BTreeSet::new();
         for index in 0..archive.len() {
             let file = archive.by_index(index)?;
@@ -580,7 +592,12 @@ impl LoadedSession {
         let session: Session = parse_unique_json(&bytes)?;
         session.validate()?;
         for (asset, length, _) in required_assets(&session) {
-            let file = archive.by_name(asset)?;
+            let file = archive.by_name(asset).map_err(|error| match error {
+                zip::result::ZipError::FileNotFound => {
+                    invalid(format!("missing required asset {asset}"))
+                }
+                other => SessionError::Archive(other),
+            })?;
             if file.size() != length {
                 return Err(invalid(format!("asset {asset} has wrong size")));
             }
@@ -641,6 +658,26 @@ impl AssetSource for BTreeMap<String, Vec<u8>> {
     }
 }
 
+struct LimitedAssetWriter<'a, W> {
+    writer: &'a mut W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for LimitedAssetWriter<'_, W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() as u64 > self.remaining {
+            return Err(std::io::Error::other("asset exceeds declared size"));
+        }
+        let written = self.writer.write(data)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 fn required_assets(session: &Session) -> Vec<(&str, u64, &str)> {
     let mut assets = Vec::new();
     for source in &session.sources {
@@ -680,9 +717,13 @@ pub fn save(
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         writer.start_file("manifest.json", options)?;
         serde_json::to_writer(&mut writer, session)?;
-        for (name, _, _) in required_assets(session) {
+        for (name, length, _) in required_assets(session) {
             writer.start_file(name, options)?;
-            assets.copy_asset(name, &mut writer)?;
+            let mut bounded = LimitedAssetWriter {
+                writer: &mut writer,
+                remaining: length,
+            };
+            assets.copy_asset(name, &mut bounded)?;
         }
         writer.finish()?;
     }
@@ -959,5 +1000,259 @@ pub(crate) mod tests {
             std::fs::read(path).expect("read preserved original"),
             original
         );
+    }
+
+    macro_rules! rejects_manifest_mutation {
+        ($name:ident, $change:expr, $message:literal) => {
+            #[test]
+            fn $name() {
+                let (mut session, _) = two_chunks();
+                ($change)(&mut session);
+                let error = session.validate().expect_err("invalid manifest");
+                assert!(error.to_string().contains($message), "{error}");
+            }
+        };
+    }
+
+    rejects_manifest_mutation!(
+        rejects_chunk_gap,
+        |s: &mut Session| s.analyses[0].chunks[1].first_frame = 2,
+        "invalid chunk"
+    );
+    rejects_manifest_mutation!(
+        rejects_chunk_overlap,
+        |s: &mut Session| s.analyses[0].chunks[1].first_frame = 0,
+        "invalid chunk"
+    );
+    rejects_manifest_mutation!(
+        rejects_out_of_order_chunks,
+        |s: &mut Session| s.analyses[0].chunks.reverse(),
+        "invalid chunk"
+    );
+    rejects_manifest_mutation!(
+        rejects_missing_chunk_descriptor,
+        |s: &mut Session| {
+            s.analyses[0].chunks.pop();
+        },
+        "coverage mismatch"
+    );
+    rejects_manifest_mutation!(
+        rejects_excessive_chunk_size,
+        |s: &mut Session| s.analyses[0].chunks[0].byte_length = MAX_ANALYSIS_CHUNK_BYTES + 1,
+        "maximum size"
+    );
+    rejects_manifest_mutation!(
+        rejects_invalid_digest,
+        |s: &mut Session| s.analyses[0].chunks[0].sha256 = "not-a-digest".into(),
+        "invalid chunk"
+    );
+    rejects_manifest_mutation!(
+        rejects_duplicate_object_id,
+        |s: &mut Session| s.nodes.push(s.nodes[0].clone()),
+        "duplicate global object ID"
+    );
+    rejects_manifest_mutation!(
+        rejects_broken_graph_reference,
+        |s: &mut Session| s.nodes[1].inputs[0] = NodeId::new("missing").unwrap(),
+        "missing input"
+    );
+    rejects_manifest_mutation!(
+        rejects_missing_branch_head,
+        |s: &mut Session| {
+            s.workspace_revisions[0].branches[0].head_project_revision_id =
+                ProjectRevisionId::new("missing").unwrap()
+        },
+        "missing head"
+    );
+    rejects_manifest_mutation!(
+        rejects_missing_active_branch,
+        |s: &mut Session| {
+            s.workspace_revisions[0].active_branch_id = Some(BranchId::new("missing").unwrap())
+        },
+        "invalid active branch"
+    );
+    rejects_manifest_mutation!(
+        rejects_comparison_output_mismatch,
+        |s: &mut Session| {
+            s.workspace_revisions[0].comparison_slots.a = Some(ComparisonSlot {
+                project_revision_id: s.project_revisions[0].id.clone(),
+                layer_revision_id: s.layer_revisions[0].id.clone(),
+                output_node_id: s.nodes[0].id.clone(),
+                extensions: Extensions::new(),
+            })
+        },
+        "comparison slot does not match"
+    );
+    rejects_manifest_mutation!(
+        rejects_missing_comparison_project,
+        |s: &mut Session| {
+            s.workspace_revisions[0].comparison_slots.a = Some(ComparisonSlot {
+                project_revision_id: ProjectRevisionId::new("missing").unwrap(),
+                layer_revision_id: s.layer_revisions[0].id.clone(),
+                output_node_id: s.layer_revisions[0].output_node_id.clone(),
+                extensions: Extensions::new(),
+            })
+        },
+        "comparison slot has missing project"
+    );
+
+    macro_rules! rejects_missing_field {
+        ($name:ident, $object:literal, $field:literal) => {
+            #[test]
+            fn $name() {
+                let (session, _) = example();
+                let mut value = serde_json::to_value(session).unwrap();
+                value
+                    .pointer_mut($object)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove($field);
+                assert!(
+                    parse_unique_json::<Session>(&serde_json::to_vec(&value).unwrap()).is_err()
+                );
+            }
+        };
+    }
+
+    rejects_missing_field!(requires_source_location, "/sources/0", "location");
+    rejects_missing_field!(requires_source_digest, "/sources/0", "sha256");
+    rejects_missing_field!(requires_analysis_backend, "/analyses/0", "backend");
+    rejects_missing_field!(requires_analysis_parameters, "/analyses/0", "parameters");
+    rejects_missing_field!(requires_chunk_digest, "/analyses/0/chunks/0", "sha256");
+    rejects_missing_field!(
+        requires_chunk_frame_count,
+        "/analyses/0/chunks/0",
+        "frame_count"
+    );
+    rejects_missing_field!(requires_node_input_list, "/nodes/1", "inputs");
+    rejects_missing_field!(requires_freeze_resolution, "/nodes/1/params", "resolution");
+    rejects_missing_field!(requires_selection_definition, "/selections/0", "definition");
+    rejects_missing_field!(
+        requires_layer_baseline,
+        "/layer_revisions/0",
+        "baseline_node_id"
+    );
+    rejects_missing_field!(
+        requires_project_layers,
+        "/project_revisions/0",
+        "layer_revision_ids"
+    );
+    rejects_missing_field!(
+        requires_workspace_branches,
+        "/workspace_revisions/0",
+        "branches"
+    );
+    rejects_missing_field!(
+        requires_branch_head,
+        "/workspace_revisions/0/branches/0",
+        "head_project_revision_id"
+    );
+    rejects_missing_field!(
+        requires_comparison_output,
+        "/workspace_revisions/0/comparison_slots/A",
+        "output_node_id"
+    );
+    rejects_missing_field!(requires_history_redo, "/history", "redo");
+
+    #[test]
+    fn undeclared_core_field_is_not_silently_discarded() {
+        let (session, _) = example();
+        let mut value = serde_json::to_value(session).unwrap();
+        value["nodes"][0]["unexpected"] = serde_json::json!(true);
+        assert!(parse_unique_json::<Session>(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn missing_required_archive_chunk_names_the_asset() {
+        let (session, _) = example();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.spivac");
+        let mut writer = ZipWriter::new(File::create(&path).unwrap());
+        writer
+            .start_file("manifest.json", SimpleFileOptions::default())
+            .unwrap();
+        serde_json::to_writer(&mut writer, &session).unwrap();
+        writer.finish().unwrap();
+        let error = match LoadedSession::open(path) {
+            Ok(_) => panic!("missing chunk was accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("analyses/an1/chunk-0.jsonl"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn save_rejects_asset_larger_than_declared_without_replacing_target() {
+        let (session, mut assets) = example();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.spivac");
+        save(&path, &session, &assets).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assets
+            .get_mut("analyses/an1/chunk-0.jsonl")
+            .unwrap()
+            .push(b'X');
+        let error = save(&path, &session, &assets).unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds declared size"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn rejects_missing_required_nullable_observation_fields() {
+        let (_, assets) = example();
+        let frame: Value = parse_unique_json(&assets["analyses/an1/chunk-0.jsonl"]).unwrap();
+        for field in ["phase_radians", "track_id"] {
+            let mut mutated = frame.clone();
+            mutated["observations"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                parse_unique_json::<AnalysisFrame>(&serde_json::to_vec(&mutated).unwrap()).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupted_chunk_digest_is_reported_on_read() {
+        let (session, mut assets) = example();
+        assets.get_mut("analyses/an1/chunk-0.jsonl").unwrap()[0] = b'X';
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("corrupt.spivac");
+        let mut writer = ZipWriter::new(File::create(&path).unwrap());
+        let options = SimpleFileOptions::default();
+        writer.start_file("manifest.json", options).unwrap();
+        serde_json::to_writer(&mut writer, &session).unwrap();
+        for (name, data) in assets {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        writer.finish().unwrap();
+        let loaded = LoadedSession::open(path).unwrap();
+        let error = loaded
+            .analysis_store(&session.analyses[0].id)
+            .unwrap()
+            .frame(0)
+            .expect_err("invalid checksum");
+        assert!(error.to_string().contains("SHA-256"), "{error}");
+    }
+
+    #[test]
+    fn truncated_archive_is_rejected() {
+        let (session, assets) = example();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("truncated.spivac");
+        save(&path, &session, &assets).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() / 2);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(LoadedSession::open(path).is_err());
     }
 }

@@ -312,4 +312,102 @@ mod tests {
             .validate(&session.analyses, &session.selections)
             .is_err());
     }
+
+    macro_rules! rejects_invalid_graph {
+        ($name:ident, $change:expr, $message:literal) => {
+            #[test]
+            fn $name() {
+                let (mut session, _) = crate::session::tests::example();
+                ($change)(&mut session);
+                let result = TransformationGraph::new(&session.nodes)
+                    .and_then(|graph| graph.validate(&session.analyses, &session.selections));
+                let error = result.expect_err("invalid graph");
+                assert!(error.to_string().contains($message), "{error}");
+            }
+        };
+    }
+
+    rejects_invalid_graph!(
+        rejects_missing_analysis,
+        |s: &mut Session| {
+            if let Transformation::Source { analysis_id, .. } = &mut s.nodes[0].operation {
+                *analysis_id = AnalysisId::new("missing").unwrap();
+            }
+        },
+        "missing analysis"
+    );
+    rejects_invalid_graph!(
+        rejects_missing_selection,
+        |s: &mut Session| {
+            if let Transformation::Transpose { selection_id, .. } = &mut s.nodes[2].operation {
+                *selection_id = Some(SelectionId::new("missing").unwrap());
+            }
+        },
+        "missing selection"
+    );
+    rejects_invalid_graph!(
+        rejects_disabled_source,
+        |s: &mut Session| s.nodes[0].enabled = false,
+        "source must be enabled"
+    );
+    rejects_invalid_graph!(
+        rejects_disabled_freeze,
+        |s: &mut Session| s.nodes[1].enabled = false,
+        "invalid freeze"
+    );
+    rejects_invalid_graph!(
+        rejects_unknown_node_version,
+        |s: &mut Session| s.nodes[2].kind_version = 2,
+        "unsupported node version"
+    );
+    rejects_invalid_graph!(
+        rejects_multiple_inputs_to_unary_transform,
+        |s: &mut Session| {
+            let source = s.nodes[0].id.clone();
+            s.nodes[2].inputs.push(source);
+        },
+        "expected at most one input"
+    );
+    rejects_invalid_graph!(
+        rejects_negative_gain,
+        |s: &mut Session| s.nodes[2].operation = Transformation::Gain {
+            multiplier: -1.0,
+            selection_id: None,
+            extensions: Extensions::new(),
+        },
+        "invalid gain"
+    );
+    rejects_invalid_graph!(
+        rejects_negative_set_frequency,
+        |s: &mut Session| s.nodes[2].operation = Transformation::SetFrequency {
+            frequency_hz: 0.0,
+            selection_id: s.selections[0].id.clone(),
+            extensions: Extensions::new(),
+        },
+        "invalid frequency"
+    );
+    rejects_invalid_graph!(
+        rejects_quantize_duplicate_degrees,
+        |s: &mut Session| s.nodes[2].operation = Transformation::Quantize {
+            base_hz: 440.0,
+            period_ratio: 2.0,
+            degrees_cents: vec![0.0, 0.0],
+            tie: TieRule::Lower,
+            selection_id: None,
+            extensions: Extensions::new(),
+        },
+        "invalid quantization scale"
+    );
+    rejects_invalid_graph!(
+        rejects_quantize_degree_outside_period,
+        |s: &mut Session| s.nodes[2].operation = Transformation::Quantize {
+            base_hz: 440.0,
+            period_ratio: 2.0,
+            degrees_cents: vec![0.0, 1200.0],
+            tie: TieRule::Lower,
+            selection_id: None,
+            extensions: Extensions::new(),
+        },
+        "invalid quantization scale"
+    );
 }
