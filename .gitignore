@@ -1,18 +1,19 @@
 # Node
 node_modules/
 *.pem
-dist/
-dist-ssr/
+/dist/
+/dist-ssr/
 *.local
 
 # Vite
-.vite
+/.vite/
 
 # Rust
-/target
-Cargo.lock
+/target/
+/src-tauri/target/
 **/*.rs.bk
-*.pdb
+*.profraw
+*.profdata
 
 # IDEs
 .vscode/
@@ -21,11 +22,6 @@ Cargo.lock
 *.swo
 *~
 .DS_Store
-
-# Build artifacts
-*.dmg
-*.exe
-*.msi
-*.app
-*.AppImage
-*.deb
+.AppleDouble/
+.Spotlight-V100/
+.Trashes/

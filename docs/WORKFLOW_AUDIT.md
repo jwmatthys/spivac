@@ -31,5 +31,24 @@ Apple Silicon is the supported macOS target; Intel builds are not tested.
 - A release is published only after every platform build succeeds. The
   release job fails if any expected file is missing.
 - Rust stable, Node LTS, and the `latest` runner images can change over time.
-- macOS and Windows workflow execution requires verification on GitHub-hosted
-  runners; local Linux validation does not establish their build results.
+- GitHub-hosted macOS and Windows workflow execution still requires
+  verification; local builds do not establish hosted-runner results.
+
+## Local Apple Silicon validation
+
+Validated on macOS 27.2.1 (arm64), Rust 1.99.0, and Node.js 24.21.0:
+
+- `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`:
+  passed (135 tests; 3 measurement tests ignored).
+- `cargo test --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin`:
+  passed.
+- `npm ci`: completed.
+- `npm run build -- --target aarch64-apple-darwin`: completed and produced
+  `spivac_0.1.0_aarch64.dmg` (3.73 MiB).
+- `hdiutil verify` reported a valid disk image; the packaged executable is
+  Mach-O arm64.
+
+The local build emitted a Tauri warning because the bundle identifier ends
+with `.app`, and Rust emitted three compiler warnings. `npm ci` also reported
+two dependency audit advisories (one moderate, one high). These were not
+changed as part of this platform validation.
