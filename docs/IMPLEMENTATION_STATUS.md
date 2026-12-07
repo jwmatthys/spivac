@@ -1,6 +1,6 @@
 # Core implementation status
 
-## Status: Foundation complete; Phase 2 Milestones 1–3 implemented
+## Status: Foundation complete; Phase 2 Milestones 1–4 implemented
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
@@ -8,7 +8,8 @@ foundation platform gate passed native Apple Silicon core, source-link, strict
 Clippy and Tauri DMG validation. Phase 2 Milestone 1 adds WAV loading and raw
 FFT analysis-frame generation; Milestone 2 adds deterministic frame-local
 spectral peak detection; Milestone 3 adds deterministic Hungarian partial
-tracking. Accepted foundation limitations remain listed below.
+tracking; Milestone 4 converts those results to the existing persisted
+analysis model. Accepted foundation limitations remain listed below.
 
 ## Implemented
 
@@ -17,7 +18,7 @@ tracking. Accepted foundation limitations remain listed below.
 | `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command and playback records. |
 | `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; explicit full-analysis integrity verification. |
-| `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection and Hungarian tracking. |
+| `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
 | `evaluation` | Source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation; scoped temporal frames; captured and live selections; shareable disposable result cache. |
@@ -25,8 +26,10 @@ tracking. Accepted foundation limitations remain listed below.
 
 Analysis tracks are inferred continuity, not voices or instruments. Peak
 detection reports independent frame-local observations; tracking links them
-without assigning musical meaning. Musical operations, playback, spectrogram
-rendering and UI integration remain unimplemented.
+without assigning musical meaning. Persisted tracks are represented by
+`Analysis.track_ids` and observation `track_id` references, not separate track
+records. Musical operations, playback, spectrogram rendering and UI integration
+remain unimplemented.
 
 ## Evaluation and caching
 
@@ -275,6 +278,32 @@ These are local observations, not performance guarantees. Reproduce each run
 with the benchmark command above, changing the duration argument to `10`,
 `60` or `300`.
 
+## Phase 2 — Milestone 4: Analysis object generation
+
+**Status: implemented and verified on Linux.** The conversion-only
+`convert_to_persistable_analysis` API maps engine frames, detected peaks and
+tracks into the existing domain `Analysis` metadata and JSONL frame chunk.
+Observation IDs are deterministic (`obs_<frame>_<bin>`); tracker IDs are
+preserved, observations are ordered by frequency and bin, and the chunk
+descriptor records its byte length and SHA-256 digest. The persisted analysis
+retains the frame reference, timing, FFT/window, peak-detection and tracking
+parameters. Empty input produces zero frames and no chunk assets.
+
+The converter validates frame, peak and track correspondence and performs no
+detection, tracking or DSP. The existing persistence format has no separate
+track records: tracks are reconstructed from the analysis track-ID list and
+frame observation references. Zero-frequency peaks are explicitly rejected
+because the persisted observation model requires positive frequencies; they
+are not silently discarded.
+
+Integration tests cover a WAV sine end to end through conversion, save, load,
+`AnalysisStore::verify_all`, track reconstruction and graph evaluation without
+rerunning analysis; two-tone deterministic IDs and observation ordering; empty
+analysis; and the zero-frequency schema boundary. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **166 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
 ## Remaining work and risks
 
 1. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
@@ -311,18 +340,19 @@ with the benchmark command above, changing the duration argument to `10`,
 
 ## Recommended next milestone
 
-**Foundation and Phase 2 Milestones 1–3 are complete.** This does
+**Foundation and Phase 2 Milestones 1–4 are complete.** This does
 not claim exhaustive session-format conformance; unread-chunk integrity,
 aggregate memory use and post-check file replacement remain explicit
 limitations. Current snapshots deliberately do not detect on-disk changes
 until reload.
 
-Continue analysis-engine work in the documented order:
+The completed analysis pipeline is:
 
 1. WAV loading — complete
 2. `rustfft` integration — complete
 3. Analysis-frame generation — complete
 4. Peak detection — complete
 5. Hungarian tracking — complete
+6. Conversion to persisted analysis objects — complete
 
 Tracks represent inferred continuity, not musical objects.

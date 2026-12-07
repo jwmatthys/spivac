@@ -3,7 +3,12 @@ use rustfft::{num_complex::Complex, FftPlanner};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub mod conversion;
 pub mod tracking;
+pub use conversion::{
+    convert_to_persistable_analysis, AnalysisConversionError, AnalysisConversionParameters,
+    PersistableAnalysis,
+};
 pub use tracking::{
     track_peaks, Track, TrackObservation, TrackingError, TrackingParameters, TrackingResult,
 };
