@@ -42,6 +42,46 @@ inclusive, and amplitude filtering retains observations whose amplitude is at
 least the configured minimum. A filter can follow a captured track or frozen
 observation selection by anchoring its selection to the preceding graph node.
 
+### Observation Frequency Transformations
+
+The graph `FrequencyTransform` operation changes observation frequencies
+without changing amplitudes, phases, timestamps, track references, selection
+membership, or provenance. It can apply to all observations or to an existing
+selection:
+
+- **Additive:** `f' = f + delta_hz`; the delta may be positive or negative.
+- **Multiplicative:** `f' = f * ratio`; the ratio must be positive and finite.
+- **Exponential:** `f' = pivot_hz * (f / pivot_hz)^exponent`; the positive,
+  finite pivot remains fixed. An exponent of `1` is identity; values between
+  `0` and `1` compress around the pivot, and values above `1` expand.
+- **Invert:** `f' = pivot_hz^2 / f`; the positive, finite pivot remains fixed.
+
+Non-finite or non-positive resulting frequencies are rejected. The operation
+uses the existing graph evaluation and session serialization; it adds no
+analysis, tracking, or musical interpretation.
+
+### Scale Quantization
+
+The graph `QuantizeToScale` operation snaps an observation to its nearest
+degree only when the logarithmic pitch distance is within `tolerance_cents`.
+Scale degrees repeat by octave from `root_frequency_hz`; ties resolve to the
+lower frequency. A zero tolerance is valid, and observations outside the
+tolerance are left unchanged. Only frequency changes; amplitudes, phases,
+timestamps, IDs, track references, selections, and provenance are preserved.
+
+Built-in scale intervals, in cents from the root, are:
+
+- **Chromatic 12-TET:** `[0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100]`
+- **Chromatic 24-TET:** `[0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 950, 1000, 1050, 1100, 1150]`
+- **Major:** `[0, 200, 400, 500, 700, 900, 1100]`
+- **Natural minor:** `[0, 200, 300, 500, 700, 800, 1000]`
+- **Pentatonic major:** `[0, 200, 400, 700, 900]`
+- **Pentatonic minor:** `[0, 300, 500, 700, 1000]`
+
+The root must be finite and positive; tolerance must be finite and
+non-negative. Quantization can be scoped to an existing selection and is
+evaluated and persisted as a regular graph operation.
+
 ---
 
 ## Foundational Operations

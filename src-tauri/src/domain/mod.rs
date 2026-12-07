@@ -325,6 +325,28 @@ pub enum TransposeUnit {
     Cents,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FrequencyTransformMode {
+    Additive { delta_hz: f64 },
+    Multiplicative { ratio: f64 },
+    Exponential { exponent: f64, pivot_hz: f64 },
+    Invert { pivot_hz: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuantizationScale {
+    #[serde(rename = "chromatic_12_tet")]
+    Chromatic12Tet,
+    #[serde(rename = "chromatic_24_tet")]
+    Chromatic24Tet,
+    Major,
+    NaturalMinor,
+    PentatonicMajor,
+    PentatonicMinor,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilterMode {
@@ -373,6 +395,13 @@ pub enum Transformation {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         extensions: Extensions,
     },
+    FrequencyTransform {
+        mode: FrequencyTransformMode,
+        #[serde(deserialize_with = "required_option")]
+        selection_id: Option<SelectionId>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
     Gain {
         multiplier: f64,
         #[serde(deserialize_with = "required_option")]
@@ -391,6 +420,15 @@ pub enum Transformation {
         period_ratio: f64,
         degrees_cents: Vec<f64>,
         tie: TieRule,
+        #[serde(deserialize_with = "required_option")]
+        selection_id: Option<SelectionId>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    QuantizeToScale {
+        root_frequency_hz: f64,
+        scale: QuantizationScale,
+        tolerance_cents: f64,
         #[serde(deserialize_with = "required_option")]
         selection_id: Option<SelectionId>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

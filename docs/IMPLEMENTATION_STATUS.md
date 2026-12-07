@@ -1,6 +1,6 @@
 # Core implementation status
 
-## Status: Foundation, Phase 2 Milestones 1–4, and Phase 3 Milestones 5–6 complete
+## Status: Foundation, Phase 2 Milestones 1–4, and Phase 3 Milestones 5–8 complete
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
@@ -12,20 +12,23 @@ tracking; Milestone 4 converts those results to the existing persisted
 analysis model. Phase 3 Milestone 5 adds track-based captured selections and
 observation-level track freezes using that persisted data. Phase 3 Milestone 6
 adds live frequency-range and amplitude-threshold observation filters through
-the existing graph selection and evaluation model. Accepted foundation
-limitations remain listed below.
+the existing graph selection and evaluation model. Phase 3 Milestone 7 adds
+selection-aware additive, multiplicative, exponential, and inversion frequency
+transforms through the existing graph and evaluation model. Phase 3 Milestone 8
+adds tolerance-limited quantization to six built-in scales using logarithmic
+pitch distance. Accepted foundation limitations remain listed below.
 
 ## Implemented
 
 | Module | Current implementation |
 | --- | --- |
-| `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command and playback records. |
+| `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command, playback and built-in scale quantization records. |
 | `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; track and track-set selections; observation-backed track freezes; explicit full-analysis integrity verification. |
 | `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
-| `evaluation` | Source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
+| `evaluation` | Source, freeze, gain, filter, scale quantize, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
 | `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
 Analysis tracks are inferred continuity, not voices or instruments. Peak
@@ -347,6 +350,45 @@ save/load/evaluation of the persisted graph and rules. The full
 passed **172 tests**, with 3 ignored. Strict all-target no-default-features
 Clippy passed with `-D warnings`.
 
+## Phase 3 — Milestone 7: Frequency transformations
+
+**Status: implemented and verified on Linux.** `FrequencyTransform` applies
+additive, multiplicative, exponential, or invert formulas to observation
+frequencies, optionally limited by an existing selection. All other
+observation data, selection membership, and provenance remain unchanged.
+Parameters must be finite; ratios, pivots, and exponential exponents must be
+strictly positive. Non-finite or non-positive results are rejected. The
+exponential calculation uses logarithms to avoid overflow in its intermediate
+frequency-to-pivot ratio, while preserving exact identity at exponent `1`.
+
+Integration tests cover all four modes, positive and negative additive shifts,
+multiplicative octave changes and compression, exponential identity,
+compression and expansion, an extreme frequency-to-pivot ratio, inversion
+twice, invalid parameters and outputs, preservation of non-frequency fields,
+selection/filter/frozen-selection chaining, graph evaluation, and save/load.
+The full `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+suite passed **175 tests**, with 3 ignored. Strict all-target
+no-default-features Clippy passed with `-D warnings`.
+
+## Phase 3 — Milestone 8: Scale quantization
+
+**Status: implemented and verified on Linux.** `QuantizeToScale` snaps
+frequencies to the nearest octave-repeating degree in Chromatic 12-TET,
+Chromatic 24-TET, Major, Natural Minor, Pentatonic Major, or Pentatonic Minor.
+It compares logarithmic pitch distance in cents and only snaps within the
+configured tolerance; otherwise, the frequency remains unchanged. Ties resolve
+to the lower frequency. Root frequencies must be finite and positive, and
+tolerances must be finite and non-negative. Existing selection scoping and
+graph serialization are used, with all non-frequency observation fields
+preserved.
+
+Integration tests cover exact and near scale degrees, all six scales,
+out-of-tolerance values, frozen-selection scoping, invalid parameters,
+frequency-only changes, graph evaluation, and save/load. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **178 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
 ## Remaining work and risks
 
 1. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
@@ -383,7 +425,7 @@ Clippy passed with `-D warnings`.
 
 ## Recommended next milestone
 
-**Foundation, Phase 2 Milestones 1–4 and Phase 3 Milestones 5–6 are complete.**
+**Foundation, Phase 2 Milestones 1–4 and Phase 3 Milestones 5–8 are complete.**
 This does not claim exhaustive session-format conformance; unread-chunk
 integrity, aggregate memory use and post-check file replacement remain explicit
 limitations. Current snapshots deliberately do not detect on-disk changes
@@ -399,5 +441,7 @@ The completed analysis pipeline is:
 6. Conversion to persisted analysis objects — complete
 7. Track selection and extraction — complete
 8. Partial filtering — complete
+9. Frequency transformations — complete
+10. Scale quantization — complete
 
 Tracks represent inferred continuity, not musical objects.

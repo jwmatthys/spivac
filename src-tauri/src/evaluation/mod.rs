@@ -610,6 +610,24 @@ impl<'a> Evaluator<'a> {
                             }
                         };
                     }
+                    Transformation::FrequencyTransform { mode, .. } => {
+                        let frequency = observation.frequency_hz;
+                        observation.frequency_hz = match mode {
+                            FrequencyTransformMode::Additive { delta_hz } => frequency + delta_hz,
+                            FrequencyTransformMode::Multiplicative { ratio } => frequency * ratio,
+                            FrequencyTransformMode::Exponential { exponent, pivot_hz } => {
+                                if *exponent == 1.0 || frequency == *pivot_hz {
+                                    frequency
+                                } else {
+                                    let log_pivot = pivot_hz.ln();
+                                    (log_pivot + *exponent * (frequency.ln() - log_pivot)).exp()
+                                }
+                            }
+                            FrequencyTransformMode::Invert { pivot_hz } => {
+                                *pivot_hz * (*pivot_hz / frequency)
+                            }
+                        };
+                    }
                     Transformation::Gain { multiplier, .. } => observation.amplitude *= multiplier,
                     Transformation::Quantize {
                         base_hz,
@@ -622,6 +640,19 @@ impl<'a> Evaluator<'a> {
                             *base_hz,
                             *period_ratio,
                             degrees_cents,
+                        )?;
+                    }
+                    Transformation::QuantizeToScale {
+                        root_frequency_hz,
+                        scale,
+                        tolerance_cents,
+                        ..
+                    } => {
+                        observation.frequency_hz = quantize_to_scale(
+                            observation.frequency_hz,
+                            *root_frequency_hz,
+                            *scale,
+                            *tolerance_cents,
                         )?;
                     }
                     Transformation::SetFrequency { frequency_hz, .. } => {
@@ -715,8 +746,10 @@ impl<'a> Evaluator<'a> {
 fn operation_selection(operation: &Transformation) -> Option<&SelectionId> {
     match operation {
         Transformation::Transpose { selection_id, .. }
+        | Transformation::FrequencyTransform { selection_id, .. }
         | Transformation::Gain { selection_id, .. }
-        | Transformation::Quantize { selection_id, .. } => selection_id.as_ref(),
+        | Transformation::Quantize { selection_id, .. }
+        | Transformation::QuantizeToScale { selection_id, .. } => selection_id.as_ref(),
         Transformation::Filter { selection_id, .. }
         | Transformation::SetFrequency { selection_id, .. }
         | Transformation::SetAmplitude { selection_id, .. } => Some(selection_id),
@@ -894,6 +927,57 @@ fn quantize(
     } else {
         Err(EvaluationError::Invalid(
             "quantization produced an invalid frequency".into(),
+        ))
+    }
+}
+
+fn quantize_to_scale(
+    frequency: f64,
+    root_frequency_hz: f64,
+    scale: QuantizationScale,
+    tolerance_cents: f64,
+) -> Result<f64, EvaluationError> {
+    let relative_cents = (frequency.log2() - root_frequency_hz.log2()) * 1200.0;
+    let intervals = match scale {
+        QuantizationScale::Chromatic12Tet => &[
+            0.0, 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0, 1000.0, 1100.0,
+        ][..],
+        QuantizationScale::Chromatic24Tet => &[
+            0.0, 50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 350.0, 400.0, 450.0, 500.0, 550.0, 600.0,
+            650.0, 700.0, 750.0, 800.0, 850.0, 900.0, 950.0, 1000.0, 1050.0, 1100.0, 1150.0,
+        ],
+        QuantizationScale::Major => &[0.0, 200.0, 400.0, 500.0, 700.0, 900.0, 1100.0],
+        QuantizationScale::NaturalMinor => &[0.0, 200.0, 300.0, 500.0, 700.0, 800.0, 1000.0],
+        QuantizationScale::PentatonicMajor => &[0.0, 200.0, 400.0, 700.0, 900.0],
+        QuantizationScale::PentatonicMinor => &[0.0, 300.0, 500.0, 700.0, 1000.0],
+    };
+    let mut best: Option<(f64, f64)> = None;
+    for interval in intervals {
+        let lower_octave = ((relative_cents - interval) / 1200.0).floor();
+        for octave in [lower_octave, lower_octave + 1.0] {
+            let candidate_cents = interval + octave * 1200.0;
+            let distance = (relative_cents - candidate_cents).abs();
+            if best.is_none_or(|(best_distance, best_cents)| {
+                distance < best_distance
+                    || (distance == best_distance && candidate_cents < best_cents)
+            }) {
+                best = Some((distance, candidate_cents));
+            }
+        }
+    }
+
+    let (distance, candidate_cents) =
+        best.ok_or_else(|| EvaluationError::Invalid("empty quantization scale".into()))?;
+    if distance > tolerance_cents {
+        return Ok(frequency);
+    }
+
+    let quantized = 2.0_f64.powf(root_frequency_hz.log2() + candidate_cents / 1200.0);
+    if quantized.is_finite() && quantized > 0.0 {
+        Ok(quantized)
+    } else {
+        Err(EvaluationError::Invalid(
+            "scale quantization produced an invalid frequency".into(),
         ))
     }
 }

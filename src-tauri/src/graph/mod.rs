@@ -159,6 +159,26 @@ impl TransformationGraph {
                             }
                             selection_id.as_ref()
                         }
+                        Transformation::FrequencyTransform {
+                            mode, selection_id, ..
+                        } => {
+                            let valid = match mode {
+                                FrequencyTransformMode::Additive { delta_hz } => {
+                                    delta_hz.is_finite()
+                                }
+                                FrequencyTransformMode::Multiplicative { ratio } => {
+                                    positive(*ratio)
+                                }
+                                FrequencyTransformMode::Exponential { exponent, pivot_hz } => {
+                                    positive(*exponent) && positive(*pivot_hz)
+                                }
+                                FrequencyTransformMode::Invert { pivot_hz } => positive(*pivot_hz),
+                            };
+                            if !valid {
+                                return Err(invalid("invalid frequency transform parameters"));
+                            }
+                            selection_id.as_ref()
+                        }
                         Transformation::Gain {
                             multiplier,
                             selection_id,
@@ -188,6 +208,17 @@ impl TransformationGraph {
                                 || degrees_cents.windows(2).any(|pair| pair[0] >= pair[1])
                             {
                                 return Err(invalid("invalid quantization scale"));
+                            }
+                            selection_id.as_ref()
+                        }
+                        Transformation::QuantizeToScale {
+                            root_frequency_hz,
+                            tolerance_cents,
+                            selection_id,
+                            ..
+                        } => {
+                            if !positive(*root_frequency_hz) || !nonnegative(*tolerance_cents) {
+                                return Err(invalid("invalid scale quantization parameters"));
                             }
                             selection_id.as_ref()
                         }
