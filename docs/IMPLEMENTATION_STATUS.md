@@ -1,13 +1,14 @@
 # Core implementation status
 
-## Status: Foundation complete; Phase 2 Milestones 1–2 implemented
+## Status: Foundation complete; Phase 2 Milestones 1–3 implemented
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
 foundation platform gate passed native Apple Silicon core, source-link, strict
 Clippy and Tauri DMG validation. Phase 2 Milestone 1 adds WAV loading and raw
 FFT analysis-frame generation; Milestone 2 adds deterministic frame-local
-spectral peak detection. Accepted foundation limitations remain listed below.
+spectral peak detection; Milestone 3 adds deterministic Hungarian partial
+tracking. Accepted foundation limitations remain listed below.
 
 ## Implemented
 
@@ -16,16 +17,16 @@ spectral peak detection. Accepted foundation limitations remain listed below.
 | `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command and playback records. |
 | `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; explicit full-analysis integrity verification. |
-| `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation and configurable frame-local peak detection. |
+| `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection and Hungarian tracking. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
 | `evaluation` | Source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation; scoped temporal frames; captured and live selections; shareable disposable result cache. |
 | `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
 Analysis tracks are inferred continuity, not voices or instruments. Peak
-detection reports independent frame-local observations only; partial tracking,
-musical operations, playback, spectrogram rendering and UI integration remain
-unimplemented.
+detection reports independent frame-local observations; tracking links them
+without assigning musical meaning. Musical operations, playback, spectrogram
+rendering and UI integration remain unimplemented.
 
 ## Evaluation and caching
 
@@ -233,6 +234,47 @@ Reproduce a duration with
 `cargo bench --manifest-path src-tauri/Cargo.toml --no-default-features
 --bench analysis_frames -- 10`, replacing `10` with `60` or `300`.
 
+## Phase 2 — Milestone 3: Hungarian partial tracking
+
+**Status: implemented and verified on Linux.** `track_peaks` takes the ordered
+analysis frames and the detected peaks for each frame. It builds an
+augmented assignment matrix with dummy rows and columns, then solves the
+minimum-cost one-to-one assignment with a pure-Rust Hungarian algorithm.
+Assignment cost is absolute frequency distance in Hz; the configurable
+`max_frequency_deviation_hz` gate defaults to **50 Hz**. Magnitude is retained
+in observations but is not part of the initial cost.
+
+Unmatched peaks start tracks with deterministic `TrackId`s. Unmatched tracks
+end immediately. Empty frames and gaps in frame indices end all active tracks;
+there is no gap filling, resurrection, interpolation, smoothing or assignment
+across a gap. Each track stores start/end frame indices and ordered
+observations containing frame index, timestamp, frequency and magnitude.
+IDs are deterministic within a result, not identities across reanalysis.
+Crossing and ambiguous peaks can still produce identity errors; tracks are
+analysis hypotheses, not voices, notes, instruments or musical objects.
+
+The 9 tracking integration tests cover a stable sine, two tones, crossing
+peaks, appearance/disappearance, silence, a frequency gate, skipped frames,
+determinism/reproducibility, one-to-one matching and a case where Hungarian
+assignment improves on greedy pairing. The full no-default-features suite
+passed **162 tests**, with 3 ignored; strict all-target Clippy and formatting
+checks passed.
+
+The release benchmark measures frame generation, peak detection and tracking
+separately. These single-run Linux measurements use deterministic mono 16-bit,
+48 kHz, 440 Hz WAV files, default frame parameters, a 150-unit peak threshold
+and the 50 Hz tracking gate. Each input frame has one detected peak.
+
+| WAV duration | Frames | Frame generation (ms) | Peak detection (ms) | Tracking (ms) | Tracks | Assignments |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 s | 934 | 8.050 | 6.094 | 0.236 | 1 | 933 |
+| 60 s | 5,622 | 47.180 | 38.722 | 1.546 | 1 | 5,621 |
+| 5 min | 28,122 | 251.492 | 187.081 | 7.232 | 1 | 28,121 |
+
+These are local observations, not performance guarantees. Reproduce each run
+with the benchmark command above, changing the duration argument to `10`,
+`60` or `300`.
+
 ## Remaining work and risks
 
 1. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
@@ -269,7 +311,7 @@ Reproduce a duration with
 
 ## Recommended next milestone
 
-**Foundation and Phase 2 Milestones 1–2 are complete.** This does
+**Foundation and Phase 2 Milestones 1–3 are complete.** This does
 not claim exhaustive session-format conformance; unread-chunk integrity,
 aggregate memory use and post-check file replacement remain explicit
 limitations. Current snapshots deliberately do not detect on-disk changes
@@ -281,6 +323,6 @@ Continue analysis-engine work in the documented order:
 2. `rustfft` integration — complete
 3. Analysis-frame generation — complete
 4. Peak detection — complete
-5. Hungarian tracking — next milestone
+5. Hungarian tracking — complete
 
 Tracks represent inferred continuity, not musical objects.

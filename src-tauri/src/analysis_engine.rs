@@ -3,6 +3,11 @@ use rustfft::{num_complex::Complex, FftPlanner};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub mod tracking;
+pub use tracking::{
+    track_peaks, Track, TrackObservation, TrackingError, TrackingParameters, TrackingResult,
+};
+
 #[derive(Debug, Error)]
 pub enum AnalysisEngineError {
     #[error("invalid WAV file '{path}': {source}")]
