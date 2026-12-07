@@ -3,13 +3,68 @@ use crate::session::{parse_unique_json, MAX_ANALYSIS_CHUNK_BYTES};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Cursor, Read, Seek};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use zip::ZipArchive;
 
+pub const MAX_ARCHIVE_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum SnapshotError {
+    #[error("cannot read session archive snapshot: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(
+        "session archive is {size} bytes, exceeding the {limit}-byte in-memory snapshot limit"
+    )]
+    TooLarge { size: u64, limit: u64 },
+    #[error("cannot allocate {size}-byte session archive snapshot: {reason}")]
+    Allocation { size: u64, reason: String },
+}
+
+pub(crate) fn read_archive_snapshot(path: &Path) -> Result<Arc<Vec<u8>>, SnapshotError> {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    Ok(Arc::new(read_bounded_snapshot(
+        file,
+        size,
+        MAX_ARCHIVE_SNAPSHOT_BYTES,
+    )?))
+}
+
+fn read_bounded_snapshot<R: Read>(
+    reader: R,
+    size: u64,
+    limit: u64,
+) -> Result<Vec<u8>, SnapshotError> {
+    if size > limit {
+        return Err(SnapshotError::TooLarge { size, limit });
+    }
+    let capacity = usize::try_from(size).map_err(|_| SnapshotError::TooLarge { size, limit })?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|error| SnapshotError::Allocation {
+            size,
+            reason: error.to_string(),
+        })?;
+    let read_limit = limit
+        .checked_add(1)
+        .ok_or(SnapshotError::TooLarge { size: limit, limit })?;
+    reader.take(read_limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(SnapshotError::TooLarge {
+            size: bytes.len() as u64,
+            limit,
+        });
+    }
+    Ok(bytes)
+}
+
 #[derive(Debug, Error)]
 pub enum AnalysisError {
+    #[error("{0}")]
+    Snapshot(#[from] SnapshotError),
     #[error("analysis I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("analysis archive: {0}")]
@@ -22,8 +77,6 @@ pub enum AnalysisError {
     TrackNotFound(TrackId),
     #[error("observation {0} not found")]
     ObservationNotFound(ObservationId),
-    #[error("analysis archive changed during access")]
-    ArchiveChanged,
 }
 
 pub struct AnalysisStore {
@@ -39,7 +92,7 @@ impl AnalysisStore {
         analysis: Arc<Analysis>,
         archive_path: impl Into<PathBuf>,
     ) -> Result<Self, AnalysisError> {
-        let archive = Arc::new(std::fs::read(archive_path.into())?);
+        let archive = read_archive_snapshot(&archive_path.into())?;
         Ok(Self::from_snapshot(analysis, archive))
     }
 
@@ -276,5 +329,25 @@ mod tests {
         );
         store.clear_cache();
         assert_eq!(first, store.cache_identity() as *const [u8; 32]);
+    }
+
+    #[test]
+    fn snapshot_size_limit_accepts_exact_boundary_and_rejects_one_byte_over() {
+        assert_eq!(
+            read_bounded_snapshot(Cursor::new(b"12345678"), 8, 8).unwrap(),
+            b"12345678"
+        );
+        assert!(matches!(
+            read_bounded_snapshot(Cursor::new(b"123456789"), 9, 8),
+            Err(SnapshotError::TooLarge { size: 9, limit: 8 })
+        ));
+    }
+
+    #[test]
+    fn snapshot_size_limit_detects_growth_after_metadata_read() {
+        assert!(matches!(
+            read_bounded_snapshot(Cursor::new(b"123456789"), 7, 8),
+            Err(SnapshotError::TooLarge { size: 9, limit: 8 })
+        ));
     }
 }

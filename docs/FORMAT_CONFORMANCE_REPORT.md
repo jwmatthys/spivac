@@ -13,76 +13,85 @@ below are **Implemented**, **Partially Implemented**, and **Not Implemented**.
 | Extension preservation | Partially Implemented: unknown values survive archive round-trip at many nested locations; all operation parameters, live rules, source-location variants and captured track members additionally have serde-only round trips. Commands and all combinations have not been independently archive-round-tripped. |
 | Analysis chunks: order, ranges, byte count and SHA-256 | Partially Implemented: multi-chunk round trip, gaps, overlap, order, missing descriptors/assets and bad digest are tested. Two individually valid but mutually inconsistent chunks are rejected by `verify_all()` for duplicate observations and reversed timestamps. Scoped reads do **not** check untouched chunks or cross-chunk invariants; a successful open is not a full integrity scan. |
 | Graph, layer, project, branch, history and comparison references | Partially Implemented: broken graph/branch/slot references, cycles and history behavior are covered, as are save/load and branch/redo integration; the complete combinatorial matrix and multi-layer shared-analysis scenario remain unverified. |
-| Relative and absolute source URIs | Partially Implemented: the subset and restrictions below are validated and exercised on Linux. It does not accept every format-valid URI and native Windows/macOS resolution of the latest changes is unverified. |
-| Missing, changed or inaccessible linked source; relink and consent | Partially Implemented: explicit authorized inspection reports status and hashes bytes; verified relink changes only the location. The caller must implement disclosure/authorization and portability warnings. The API does not retain an open verified file for subsequent use; recheck on every access. |
+| Relative and absolute source URIs | Partially Implemented: documented URI-reference subset and platform resolution below are validated on Linux. Some legal URI syntax is intentionally rejected as ambiguous; Windows/macOS results for these changes are unverified. |
+| Missing, changed or inaccessible linked source; relink and consent | Partially Implemented: status, digest verification, relink and save/reload behavior are tested on Linux. APIs cannot enforce consent; the caller must authorize before inspection/relink. Inspection returns a path/status, not a held open handle, so replacement after verification remains possible. |
 | Embedded audio and assets | Partially Implemented: required archive entries and stored-asset length/hash are checked when read or saved; adversarial embedded-source cases need broader tests. |
-| Resource limits | Partially Implemented: manifest and individual uncompressed chunks have 64 MiB limits; archive entries are limited to 100,000; save bounds an asset by its declared length. Session open now retains the entire compressed archive in memory without a snapshot-size limit. Oversized chunk and save-asset cases are tested; archive-sized or aggregate-memory exhaustion, exact boundaries and compressed bombs remain risks. These implementation limits can reject otherwise valid format files. |
+| Resource limits | Partially Implemented: manifest and individual uncompressed chunks have 64 MiB limits; archive entries are limited to 100,000; save bounds an asset by its declared length; the compressed archive snapshot is limited to 512 MiB. Unit and sparse-file tests cover the snapshot boundary and rejection. Aggregate process-memory limits, compression-ratio limits and broader hostile-archive stress tests remain unverified. These implementation limits can reject otherwise valid format files. |
 | Unsupported semantics and migrations | Partially Implemented: unknown core fields/versions are rejected; original destination survives tested save failure. Migration and read-only inspection are not implemented and migration-failure behavior is untested. |
 | Disposable caches, no implicit analysis | Partially Implemented: tested core evaluation and stored-analysis reload do not invoke an analysis engine. Cache fingerprints identify immutable in-memory snapshots; disk changes are observed only after reload. Concurrent capture and full format conformance remain unverified. See [CACHE_VALIDATION_REPORT.md](CACHE_VALIDATION_REPORT.md). |
-| Native cross-platform source handling | Partially Implemented: baseline relative-link status and relink tests passed on Linux, Windows and macOS; expanded URI handling and native absolute links have not yet been verified on Windows or macOS. |
+| Native cross-platform source handling | Partially Implemented: the expanded suite is verified on Linux only. Windows and macOS runs of this revision are required; previous baseline CI is not evidence for the current snapshot and URI changes. |
 
 ## Linked source URI and relink policy
 
-The core accepts ASCII URI path characters and UTF-8 bytes encoded as `%HH`.
-Relative links are resolved against the session file's directory. Literal or
-percent-encoded `..` components are allowed, as explicitly confirmed for the
-accepted format; the caller must disclose and authorize the resolved path,
-including symlink targets. Dot segments are decoded and normalized lexically
-before filesystem access, so `link/../file` does not follow `link` as a
-symlink before resolving `..`. Absolute links use the case-insensitive
-`file` scheme with an empty or `localhost` authority: POSIX paths resolve on Unix, and
-`/C:/...` drive paths on Windows. Unix treats `/C:/...` as a POSIX path,
-not as a Windows drive; absolute links are not portable.
+### URI form matrix
 
-The parser rejects remote authorities, other schemes, query/fragment syntax,
-invalid escapes or UTF-8, raw non-ASCII, controls/NUL, raw backslashes and
-encoded `/`. A raw colon is not allowed in the first relative segment, but
-encoded colons there and colons in later segments are accepted. Encoded
-backslashes are accepted as POSIX filename characters. Windows rejects
-decoded colons or backslashes in relative paths and, apart from the drive
-colon, in absolute paths, returning `UnsupportedPlatform`. UNC paths and empty
-relative references are not supported. These restrictions are a conservative subset, not full
-Session Format 1.0 URI-reference compatibility.
+| URI form | Result | Platform behavior / format assessment |
+| --- | --- | --- |
+| Relative path such as `audio/speech.wav` | Supported | Resolved against the session directory. |
+| Relative path containing UTF-8 percent encoding, spaces or escaped punctuation | Supported when decoding produces a valid path | Invalid UTF-8, NUL, controls, malformed escapes and raw non-ASCII are rejected. This matches the format's UTF-8 percent-encoding requirement. |
+| Relative literal or percent-encoded `..` path, including outside session directory | Supported | Dot segments normalize lexically. Explicitly allowed by section 4; caller authorization/disclosure still applies. |
+| Raw colon in first relative segment (e.g. `a:b`) | Rejected | Scheme ambiguity; `%3A` is accepted instead. Colon in later segments validates, but Windows resolution rejects decoded colons. |
+| Percent-encoded `/` or `\` (`%2F`, `%2f`, `%5C`, `%5c`) | Rejected | Session Format 1.0 now explicitly prohibits encoded path separators because they can change component boundaries after decoding. |
+| Absolute `file:///...` URI | Supported when locally representable | Unix resolves POSIX paths. Windows accepts `/C:/...` drive-absolute paths; POSIX paths on Windows return `UnsupportedPlatform`. Unix treats `/C:/...` as a POSIX path. |
+| Absolute `file:///` root URI | Supported | Resolves to the filesystem root on Unix; Windows rejects it because no drive is specified. |
+| Absolute `file://localhost/...` URI | Supported as a local-file extension | Resolves like `file:///...`; the specification example uses an empty authority, while localhost is accepted too. |
+| Absolute file URI with dot segments or escaped UTF-8/spaces | Supported | Dot segments normalize lexically; percent-decoded path bytes must be UTF-8. |
+| Network authority / UNC (`file://host/...`, `file:////host/...`) | Rejected | Network URLs are not permitted by 1.0. |
+| Other schemes, raw query/fragment delimiters, empty relative URI | Rejected | No audio-source interpretation is specified for these forms. |
+| Malformed `%HH`, invalid UTF-8, controls/NUL | Rejected | Avoids malformed or invalid filesystem paths. |
 
-`linked_source_path` and `linked_location_path` resolve without opening the
-source. After the caller grants access, `inspect_linked_source_authorized`
-returns available, missing, changed (including the observed SHA-256), or
-inaccessible. `relink_source_authorized` accepts a candidate location only
-when its bytes match the source's recorded SHA-256, leaving analysis and
-source identity unchanged; existing unknown location extensions are retained
-and conflicting replacements are rejected. Relink does not create an undo
-command. Save persists the new location. Hashing verifies the file at the time of inspection, not
-its identity at a later access; symlink or file replacement races require a
-future consumer to open and verify the actual file it uses. The core itself
-does not provide a consent UI or enforce authorization of callers.
+This table states implementation behavior, not a claim that every URI form
+accepted by a general URI-reference parser is implemented. Remote sources are
+explicitly outside the format. Platform-specific native behavior for Windows
+and macOS is not verified for this revision.
+
+### Source-access contract
+
+`linked_location_path` and `linked_source_path` resolve and return a path; they
+do not open it. The caller must disclose the resolved target, including any
+symlink target, and obtain authorization **before** calling
+`inspect_linked_source_authorized` or `relink_source_authorized`. The API
+names do not enforce or prove consent.
+
+Inspection opens a regular file, hashes bytes read from that open handle, and
+reports `Available` only when the digest equals the recorded source SHA-256.
+It distinguishes `Missing`, `Changed` (including observed digest) and
+`Inaccessible`. Relinking changes only the stored location after candidate
+bytes match the recorded digest; a rejected candidate leaves the old location
+unchanged. Existing location extensions are retained and conflicting values
+are errors. Tests cover save/reload persistence. Relinking does not change
+source identity, analysis content, or create an undo command.
+
+Verification applies only to bytes read during inspection/relink. The API
+returns a path/status, not a verified open file handle, so later replacement,
+symlink retargeting or modification is not prevented. A consumer that reads
+the source must re-open and verify the actual handle it consumes, after
+authorization. Absolute links are not portable; the caller should warn when
+saving them.
 
 ## Platform evidence and remaining gaps
 
-- **Verified baseline:** all six source-link tests passed on Linux, Windows
-  and macOS in [CI run 47629062496](https://github.com/jwmatthys/spivac/actions/runs/47629062496)
-  for commit `1764fae`. They cover relative links, status, relink, persistence
-  and extension behavior, but not native absolute links. The core-test steps
-  also passed on all three platforms for commit `f981344` in
-  [CI run 47629843002](https://github.com/jwmatthys/spivac/actions/runs/47629843002);
-  the overall build was still in progress when checked.
-- **Verified locally:** the expanded source-link suite passes on Linux,
-  including native absolute paths, Unicode, escaped punctuation, dot segments,
-  relink and reload. Windows-specific rejection tests are present but not run
-  here; the latest changes have not been tested natively on Windows or macOS.
-- **Implementation gaps:** format-valid URI forms above remain unsupported.
-  Consent, portability warnings and verification of the actual file at later
-  use require integration by a future source consumer.
-- **Verification gaps:** run the updated suite on native Windows and macOS,
-  and expand adversarial format cases listed in the checklist. Baseline CI
-  results do not prove the uncommitted changes work on those platforms.
-- **Documentation gap:** the specification does not enumerate every
-  supported platform-specific URI form or consumer authorization mechanism;
-  the implementation restrictions are recorded here rather than presented as
-  format requirements.
+- **Verified locally on Linux:** current source-link tests cover relative and
+  parent-directory links, absolute file URIs, URI validation, status states,
+  digest-checked relink, save/reload, and snapshot use after disk mutation.
+  Windows-only path-rejection tests are compiled only on Windows and have not
+  run in this environment.
+- **Not verified:** no current-revision native Windows or macOS results are
+  available. Older CI runs cover different commits and do not satisfy this
+  requirement.
+- **Implementation limitation:** non-native absolute paths and selected
+  URI forms are rejected, with platform behavior stated above. Encoded path
+  separators are invalid by the explicit specification decision. The core
+  cannot enforce user consent or guarantee a file remains unchanged after
+  verification; future source consumers must enforce the contract.
+- **Accepted resource policy:** the 512 MiB compressed archive snapshot cap
+  is below unlimited format size; 1.0 permits readers to reject excessive
+  sizes if they report why. See [CACHE_VALIDATION_REPORT.md](CACHE_VALIDATION_REPORT.md).
+- **Specification clarified:** encoded slash and backslash are invalid in all
+  URI paths, case-insensitively. The URI form matrix records platform-specific
+  resolution and remaining implementation restrictions.
 
-The format's section 15 end-to-end checklist is therefore **not fully met**.
-Priorities are complete URI compatibility, safe source access and consent
-integration, expanded adversarial container and extension cases, and native
-platform verification. Open captures the whole archive but intentionally
-does not validate the contents of every chunk; callers needing complete
-integrity must explicitly run `AnalysisStore::verify_all()`.
+The format's section 15 end-to-end checklist is **not fully verified**. Open
+captures the archive but intentionally does not validate every chunk;
+callers needing complete integrity must explicitly run
+`AnalysisStore::verify_all()`.

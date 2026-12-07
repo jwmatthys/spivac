@@ -29,6 +29,21 @@ fn fixture() -> (tempfile::TempDir, LoadedSession) {
 }
 
 #[test]
+fn parent_directory_link_is_explicitly_resolved_outside_session_directory() {
+    let (dir, loaded) = fixture();
+    let id = SourceId::new("source1").unwrap();
+    std::fs::write(dir.path().join("audio file.wav"), b"original audio").unwrap();
+    assert_eq!(
+        loaded.linked_source_path(&id).unwrap(),
+        dir.path().join("audio file.wav")
+    );
+    assert!(matches!(
+        loaded.inspect_linked_source_authorized(&id).unwrap(),
+        LinkedSourceStatus::Available { .. }
+    ));
+}
+
+#[test]
 fn source_status_distinguishes_missing_changed_and_matching() {
     let (dir, loaded) = fixture();
     let id = SourceId::new("source1").unwrap();
@@ -111,6 +126,7 @@ fn uri_validation_rejects_malformed_and_ambiguous_paths() {
         "https://example/a",
         "a:b",
         "a%2fb",
+        "a%5Cb",
         "a%00b",
         "a%0Ab",
         "a%FF",
@@ -131,7 +147,6 @@ fn uri_validation_rejects_malformed_and_ambiguous_paths() {
         "%2e%2e/example.wav",
         "a%3Ab",
         "folder/a:b",
-        "a%5Cb",
     ] {
         let mut session = loaded.session.clone();
         session.sources[0].location = relative(uri);
@@ -144,7 +159,11 @@ fn uri_validation_rejects_malformed_and_ambiguous_paths() {
         "file:///a%2fb",
         "file:///a%00b",
         "file:///a%FF",
+        "file:///a%",
+        "file:///a%0X",
         "file:///a?b",
+        "file:///a#b",
+        "file:///caf\u{00e9}.wav",
     ] {
         let mut session = loaded.session.clone();
         session.sources[0].location = SourceLocation::AbsoluteFile {
@@ -168,6 +187,47 @@ fn uri_validation_rejects_malformed_and_ambiguous_paths() {
             extensions: Extensions::new(),
         };
         assert!(session.validate().is_ok(), "{uri}");
+    }
+}
+
+#[test]
+fn encoded_path_separators_are_rejected_with_specific_errors() {
+    let (_, loaded) = fixture();
+    for encoded_separator in ["%2F", "%2f", "%5C", "%5c"] {
+        let relative_uri = format!("valid/audio{encoded_separator}drums.wav");
+        let location = relative(&relative_uri);
+        assert!(matches!(
+            loaded.linked_location_path(&location),
+            Err(spivac::session::SourceAccessError::EncodedSeparator(_))
+        ));
+        let mut session = loaded.session.clone();
+        session.sources[0].location = location;
+        let error = session.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("percent-encoded path separators are unsupported"),
+            "{relative_uri}: {error}"
+        );
+
+        let traversal = relative(&format!("..{encoded_separator}secret.wav"));
+        assert!(matches!(
+            loaded.linked_location_path(&traversal),
+            Err(spivac::session::SourceAccessError::EncodedSeparator(_))
+        ));
+        let absolute = SourceLocation::AbsoluteFile {
+            uri: format!("file:///Users/me/audio{encoded_separator}file.wav"),
+            extensions: Extensions::new(),
+        };
+        assert!(matches!(
+            loaded.linked_location_path(&absolute),
+            Err(spivac::session::SourceAccessError::EncodedSeparator(_))
+        ));
+        let mut session = loaded.session.clone();
+        session.sources[0].location = absolute;
+        let error = session.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("percent-encoded path separators are unsupported"),
+            "{encoded_separator}: {error}"
+        );
     }
 }
 
@@ -251,12 +311,12 @@ fn relative_uri_dot_segments_are_resolved_before_file_access() {
 
 #[cfg(unix)]
 #[test]
-fn percent_encoded_colon_and_backslash_address_posix_filenames() {
+fn percent_encoded_colon_addresses_posix_filename() {
     let (dir, mut loaded) = fixture();
     let id = SourceId::new("source1").unwrap();
-    let target = dir.path().join("project/song:mix\\take.wav");
+    let target = dir.path().join("project/song:mix.wav");
     std::fs::write(&target, b"original audio").unwrap();
-    let location = relative("song%3Amix%5Ctake.wav");
+    let location = relative("song%3Amix.wav");
     assert_eq!(loaded.linked_location_path(&location).unwrap(), target);
     let absolute = SourceLocation::AbsoluteFile {
         uri: file_uri(&target),
@@ -273,7 +333,7 @@ fn percent_encoded_colon_and_backslash_address_posix_filenames() {
 #[test]
 fn windows_rejects_colon_and_backslash_in_relative_path_segments() {
     let (_, loaded) = fixture();
-    for uri in ["song%3Amix.wav", "song%5Ctake.wav", "folder/song:mix.wav"] {
+    for uri in ["song%3Amix.wav", "folder/song:mix.wav"] {
         assert!(matches!(
             loaded.linked_location_path(&relative(uri)),
             Err(spivac::session::SourceAccessError::UnsupportedPlatform(_))
@@ -290,7 +350,6 @@ fn windows_rejects_non_native_and_ambiguous_absolute_paths() {
         "file:///C:",
         "file:///C:relative.wav",
         "file:///%C3%A9:/audio.wav",
-        "file:///C:/audio%5Cfile.wav",
         "file:///C:/audio%3Astream",
     ] {
         let location = SourceLocation::AbsoluteFile {

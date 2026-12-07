@@ -13,6 +13,8 @@ pub enum SourceAccessError {
     NotLinked,
     #[error("invalid or unsupported file URI: {0}")]
     InvalidUri(String),
+    #[error("percent-encoded path separators are unsupported: {0}")]
+    EncodedSeparator(String),
     #[error("file URI cannot be resolved on this platform: {0}")]
     UnsupportedPlatform(String),
     #[error("relink would overwrite an existing location extension: {0}")]
@@ -63,8 +65,8 @@ fn decode_path(value: &str) -> Result<String, SourceAccessError> {
             let decoded_byte = pair
                 .and_then(|pair| Some((hex(pair[0])? << 4) | hex(pair[1])?))
                 .ok_or_else(|| SourceAccessError::InvalidUri(value.into()))?;
-            if decoded_byte == b'/' {
-                return Err(SourceAccessError::InvalidUri(value.into()));
+            if decoded_byte == b'/' || decoded_byte == b'\\' {
+                return Err(SourceAccessError::EncodedSeparator(value.into()));
             }
             decoded.push(decoded_byte);
             index += 3;
@@ -241,7 +243,8 @@ fn location_extensions_mut(location: &mut SourceLocation) -> &mut Extensions {
 }
 
 impl LoadedSession {
-    /// Resolve a candidate location without accessing its target.
+    /// Resolve a candidate location without opening it. The caller must
+    /// disclose and authorize external access before inspecting or using it.
     pub fn linked_location_path(
         &self,
         location: &SourceLocation,
@@ -261,7 +264,8 @@ impl LoadedSession {
         linked_path(&self.path, &source.location)
     }
 
-    /// Caller authorizes access to the resolved path, including any symlink target.
+    /// Caller must authorize the resolved path, including symlink targets,
+    /// before calling. The digest verifies bytes read during this call only.
     pub fn inspect_linked_source_authorized(
         &self,
         id: &SourceId,
@@ -278,7 +282,9 @@ impl LoadedSession {
         ))
     }
 
-    /// Verify a user-authorized candidate before changing only the stored location.
+    /// Caller must authorize the candidate path, including symlink targets.
+    /// Only a digest-matching location is persisted; later file replacement
+    /// is not prevented or detected by this result.
     pub fn relink_source_authorized(
         &mut self,
         id: &SourceId,

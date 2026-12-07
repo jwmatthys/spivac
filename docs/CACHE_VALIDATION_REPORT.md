@@ -93,7 +93,8 @@ hashing without a separate correctness-preserving design.
 ## Immutable-snapshot measurements
 
 The user selected in-memory snapshot semantics: opening captures the archive
-bytes, and each `AnalysisStore` lazily hashes that immutable snapshot once.
+bytes, rejecting files larger than **512 MiB** before reading them, and each
+`AnalysisStore` lazily hashes that immutable snapshot once.
 All chunk reads and saved assets use those captured bytes. A later disk change
 does not affect an existing session; reload to observe it. This intentionally
 replaces the earlier tests' immediate-mutation-detection behavior.
@@ -125,10 +126,20 @@ graph evaluations 14.94 ms, and peak process RSS 180,384 KiB. RSS includes
 fixture creation, uncompressed assets and saves; it is not incremental
 snapshot memory. The prior 176,548 KiB measurement is a separate single run.
 In-memory snapshots require memory proportional to the **entire compressed
-archive**, including embedded audio, for each loaded session. No snapshot
-size limit or aggregate memory budget is implemented; large or hostile
-archives can exhaust memory. Capturing while another process writes is not a
-transactional filesystem snapshot, though the captured bytes remain immutable.
+archive**, including embedded audio, for each loaded session. The 512 MiB cap
+is a per-archive bound chosen to prevent unbounded archive reads while
+accommodating the current large-session fixture. It is not a process-wide or
+aggregate limit: multiple loaded sessions, decoded chunks and caller-retained
+results can consume more memory. Valid format files over the cap are rejected
+with a deterministic size-and-limit error; applications needing larger
+projects require a future bounded file-backed snapshot design. Capturing
+while another process writes is not a transactional filesystem snapshot,
+though the captured bytes remain immutable.
+
+The fingerprint measurements above were taken before the 512 MiB read cap
+was added. The cap bounds session/store construction but does not change the
+fingerprint or evaluation path. Current tests and Clippy pass with the cap in
+place; the recorded timings are measurements, not test assertions.
 
 Reproduce the original large-session measurements (without the temporary
 hash instrumentation) with:

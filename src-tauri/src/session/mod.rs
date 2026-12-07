@@ -32,6 +32,8 @@ pub enum SessionError {
     Archive(#[from] zip::result::ZipError),
     #[error("analysis asset: {0}")]
     Analysis(#[from] crate::analysis::AnalysisError),
+    #[error("{0}")]
+    Snapshot(#[from] crate::analysis::SnapshotError),
 }
 
 pub trait Validate {
@@ -112,17 +114,17 @@ impl Validate for Session {
                     }
                 }
                 SourceLocation::Relative { uri, .. } => {
-                    if source::validate_relative_uri(uri).is_err() {
-                        return Err(invalid(format!(
-                            "invalid relative source URI for {}",
+                    source::validate_relative_uri(uri).map_err(|error| {
+                        invalid(format!(
+                            "invalid relative source URI for {}: {error}",
                             source.id
-                        )));
-                    }
+                        ))
+                    })?;
                 }
                 SourceLocation::AbsoluteFile { uri, .. } => {
-                    if source::validate_absolute_uri(uri).is_err() {
-                        return Err(invalid(format!("invalid file URI for {}", source.id)));
-                    }
+                    source::validate_absolute_uri(uri).map_err(|error| {
+                        invalid(format!("invalid file URI for {}: {error}", source.id))
+                    })?;
                 }
             }
         }
@@ -559,7 +561,7 @@ impl LoadedSession {
     /// Capture the entire archive in memory. Reload to observe later disk changes.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SessionError> {
         let path = path.as_ref();
-        let snapshot = Arc::new(std::fs::read(path)?);
+        let snapshot = crate::analysis::read_archive_snapshot(path)?;
         let mut archive = ZipArchive::new(Cursor::new(snapshot.as_slice()))?;
         if archive.len() > MAX_ARCHIVE_ENTRIES {
             return Err(invalid(format!(
@@ -820,6 +822,28 @@ pub(crate) mod tests {
     fn documented_manifest_is_valid() {
         let (session, _) = example();
         session.validate().expect("validate format example");
+    }
+
+    #[test]
+    fn archive_snapshot_limit_rejects_oversize_with_actionable_error() {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("oversize.spivac");
+        File::create(&path)
+            .unwrap()
+            .set_len(crate::analysis::MAX_ARCHIVE_SNAPSHOT_BYTES + 1)
+            .unwrap();
+        let error = match LoadedSession::open(path) {
+            Ok(_) => panic!("oversized archive should fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            &error,
+            SessionError::Snapshot(crate::analysis::SnapshotError::TooLarge {
+                size,
+                limit
+            }) if *size == *limit + 1 && *limit == crate::analysis::MAX_ARCHIVE_SNAPSHOT_BYTES
+        ));
+        assert!(error.to_string().contains("in-memory snapshot limit"));
     }
 
     #[test]

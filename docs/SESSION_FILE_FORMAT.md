@@ -129,6 +129,12 @@ depends on the decoder; metadata is not a guarantee of decoder behavior.
 - Linked: `{"kind":"absolute_file","uri":"file:///..."} `. This is an
   absolute `file` URI. Network URLs are not permitted in 1.0.
 
+Percent-encoded path separators are not permitted. URI references must not
+contain encoded path-separator characters because they can alter
+path-component boundaries after decoding. This includes percent-encoded `/`
+and `\`, regardless of hexadecimal letter case. Path components are
+segmented before percent-decoding; decoding MUST NOT introduce separators.
+
 Relative links may point outside the session directory, but are untrusted:
 applications MUST disclose/authorize access according to their platform and
 user-consent policy. Saving an absolute link should warn that it is not

@@ -57,8 +57,10 @@ cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
 cargo clippy --manifest-path src-tauri/Cargo.toml --no-default-features --all-targets -- -D warnings
 ```
 
-Local Linux results: **130 tests passed**, with three manual measurements
-ignored by default. The 100,000-frame measurement was rerun and passed with
+Local Linux results: **135 tests passed**, with three manual measurements
+ignored by default. This includes snapshot size-boundary, over-limit, growth
+during-read, same-metadata archive replacement, source URI, relink, and
+save/reload coverage. The 100,000-frame measurement was rerun and passed with
 snapshots; the 10,000-frame result below is from the earlier implementation.
 Mutation regression tests now check the explicitly selected snapshot/reload
 boundary rather than immediate detection by already-loaded stores.
@@ -74,8 +76,10 @@ commit `f981344` passed on Linux, Windows and macOS in
 the expanded URI changes have only been tested on Linux.
 
 The reader limits the manifest and each uncompressed analysis chunk to
-64 MiB and the archive to 100,000 entries. Save rejects an asset that
-exceeds its declared size before writing it completely. These are
+64 MiB, archives to 100,000 entries, and compressed in-memory snapshots to
+512 MiB. Snapshot reads reject a known over-limit size before allocation and
+cap reads if the file grows after metadata inspection. Save rejects an asset
+that exceeds its declared size before writing it completely. These are
 implementation limits, not format limits: larger otherwise-valid projects
 are rejected explicitly.
 
@@ -91,44 +95,51 @@ limitations and reproduction steps are in
 
 ## Remaining work and risks
 
-1. **Implementation:** complete format 1.0 conformance: the URI parser accepts
-   only a subset of legal file URI paths; consent and portability warning integration, all
-   extension cases, and adversarial resource and container cases remain.
-   Lazy loading does not verify unread chunk contents or cross-chunk
-   invariants at session open. Relinking verifies the candidate at inspection
-   time, not at a subsequent use.
-2. The cache uses a linear LRU lookup and reserializes dependency paths on
+1. **Verification blocker:** run the current core and source-link tests on
+   native Windows and macOS. This checkout has only the Linux Rust target and
+   no native runners. Previous CI results are from older commits and are not
+   evidence for these URI, relink, snapshot and size-limit changes.
+2. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
+   process-wide memory budget. Multiple snapshots, decoded chunks and
+   caller-held views can collectively exceed available memory. Large archive
+   files above the cap are deliberately rejected.
+3. **Accepted source-access limitation:** the core documents caller
+   authorization and hashes bytes from an open file handle during inspection
+   or relink. It returns a path/status, not a durable verified handle; a
+   consumer must reopen and verify the actual handle it reads. No UI or source
+   consumer is included in this phase.
+4. Session open does not verify unread chunk contents or cross-chunk
+   invariants. Full integrity requires explicit `AnalysisStore::verify_all()`.
+   ZIP64/encryption/BOM adversarial cases and aggregate hostile archive
+   workloads remain outside the verified matrix.
+5. The cache uses a linear LRU lookup and reserializes dependency paths on
    requests. It does not deduplicate concurrent in-flight jobs, cancel stale
    work, enforce worker backpressure or account for all allocations held by
    active callers. `AnalysisStore`'s public chunk cache is not independently
    budgeted. Large chunks, whole-view evaluation and long graph paths still
    need broader profiling and stronger memory controls.
-3. **Snapshot memory:** session open reads the entire archive, including
-   embedded audio, into memory with no snapshot-size or aggregate memory
-   limit. Large or hostile archives can exhaust memory. The initial fingerprint
-   still costs O(archive size) per store. A concurrent rewrite during capture
-   is not synchronized into a transactional filesystem snapshot. External
-   changes after capture are not detected until reload. SHA-256 is an
-   integrity check, not authentication.
-4. **Verification:** run the current source-link tests natively on Windows and
-   macOS, including absolute paths and platform-specific rejection cases.
-   Expand multi-layer, live-selection and multi-platform integration tests.
+6. The initial fingerprint costs O(archive size) once per `AnalysisStore`.
+   A concurrent rewrite during capture is not synchronized into a
+   transactional filesystem snapshot. External changes after capture are not
+   detected until reload. SHA-256 is an integrity check, not authentication.
+7. Expand multi-layer, live-selection and multi-platform integration tests.
    The documented numerical golden cases passed on all three platforms at
    the committed baseline, but broader cases and discrete boundary decisions
    need verification.
-5. The synthetic scale tests use a single project head for their alternating
+8. The synthetic scale tests use a single project head for their alternating
    branches and only frozen graph outputs. Larger distinct branch histories,
    long paths, full-timeline operations, concurrency and real-world audio
    data require additional testing.
 
 ## Recommended next phase
 
-**Decision: NO**, the foundation is not complete. Remaining blockers are
-native Windows/macOS verification of the current source-link and snapshot
-changes; the unbounded whole-archive snapshot memory risk; outstanding
-format-conformance and resource-limit verification; and safe source-consumer
-authorization/verification integration. Current snapshots deliberately
-do not detect on-disk changes until reload. Once the exit
+**Decision: NO**, the foundation is not complete. The bounded snapshot policy
+and core source-access contract are implemented, and Session Format 1.0 now
+explicitly rejects percent-encoded path separators. Native Windows/macOS
+verification remains a blocker. Unread-chunk integrity, aggregate memory use,
+and post-check file replacement are explicit limitations, not claims of
+verified behavior.
+Current snapshots deliberately do not detect on-disk changes until reload. Once the exit
 criteria are met, the requested order is WAV loading, rustfft, peak detection,
 then Hungarian tracking. Tracks represent inferred continuity, not musical
 objects.
