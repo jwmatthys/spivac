@@ -1,7 +1,9 @@
 use crate::analysis::{AnalysisError, AnalysisStore};
+use crate::analysis_engine::PersistableAnalysis;
 use crate::domain::*;
 use crate::graph::{GraphError, TransformationGraph};
 use crate::session::{SessionError, Validate};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use thiserror::Error;
@@ -350,6 +352,188 @@ impl<'a> Evaluator<'a> {
             .ok_or_else(|| EvaluationError::Invalid(format!("target {target} was not evaluated")))
     }
 
+    /// Materialize an enabled ExtractRegion node as a standalone persisted analysis.
+    pub fn extract_region(
+        &mut self,
+        target: &NodeId,
+        analysis_id: AnalysisId,
+    ) -> Result<PersistableAnalysis, EvaluationError> {
+        let node = self
+            .graph
+            .get(target)
+            .ok_or_else(|| EvaluationError::Invalid(format!("missing target node {target}")))?;
+        let (time_start_seconds, time_end_seconds, min_frequency_hz, max_frequency_hz) =
+            match &node.operation {
+                Transformation::ExtractRegion {
+                    time_start_seconds,
+                    time_end_seconds,
+                    min_frequency_hz,
+                    max_frequency_hz,
+                    ..
+                } if node.enabled => (
+                    *time_start_seconds,
+                    *time_end_seconds,
+                    *min_frequency_hz,
+                    *max_frequency_hz,
+                ),
+                Transformation::ExtractRegion { .. } => {
+                    return Err(EvaluationError::Invalid(
+                        "cannot materialize a disabled region extraction".into(),
+                    ));
+                }
+                _ => {
+                    return Err(EvaluationError::Invalid(
+                        "target node is not a region extraction".into(),
+                    ));
+                }
+            };
+        let requested_id = analysis_id.as_str();
+        let existing_ids = std::iter::once(self.session.session.id.as_str())
+            .chain(self.session.sources.iter().map(|object| object.id.as_str()))
+            .chain(
+                self.session
+                    .analyses
+                    .iter()
+                    .map(|object| object.id.as_str()),
+            )
+            .chain(self.session.nodes.iter().map(|object| object.id.as_str()))
+            .chain(
+                self.session
+                    .selections
+                    .iter()
+                    .map(|object| object.id.as_str()),
+            )
+            .chain(
+                self.session
+                    .layer_revisions
+                    .iter()
+                    .map(|object| object.id.as_str()),
+            )
+            .chain(
+                self.session
+                    .project_revisions
+                    .iter()
+                    .map(|object| object.id.as_str()),
+            )
+            .chain(
+                self.session
+                    .workspace_revisions
+                    .iter()
+                    .map(|object| object.id.as_str()),
+            )
+            .chain(
+                self.session
+                    .commands
+                    .iter()
+                    .map(|object| object.id.as_str()),
+            );
+        if existing_ids.into_iter().any(|id| id == requested_id) {
+            return Err(EvaluationError::Invalid(format!(
+                "object ID {analysis_id} already exists"
+            )));
+        }
+        let source_node_id = node.inputs.first().cloned().ok_or_else(|| {
+            EvaluationError::Invalid("region extraction has no source node".into())
+        })?;
+
+        let source_analysis_id = self.source_analysis_id(target)?;
+        let source_analysis = self
+            .analyses
+            .get(&source_analysis_id)
+            .ok_or_else(|| {
+                EvaluationError::Invalid(format!("missing analysis store {source_analysis_id}"))
+            })?
+            .metadata()
+            .clone();
+        let view = self.evaluate(target)?;
+        let store = self.analyses.get_mut(&source_analysis_id).ok_or_else(|| {
+            EvaluationError::Invalid(format!("missing analysis store {source_analysis_id}"))
+        })?;
+        let mut frames = Vec::with_capacity(view.frames.len());
+        let mut track_ids = BTreeSet::new();
+        for (index, computed_frame) in view.frames.iter().enumerate() {
+            let source_frame = store.frame(computed_frame.frame_index)?;
+            let frame_index = u64::try_from(index)
+                .ok()
+                .filter(|&value| valid_integer(value))
+                .ok_or_else(|| {
+                    EvaluationError::Invalid("extracted frame count exceeds format limit".into())
+                })?;
+            let mut observations = Vec::with_capacity(computed_frame.observations.len());
+            for computed_observation in &computed_frame.observations {
+                if computed_observation.analysis_id != source_analysis_id {
+                    return Err(EvaluationError::Invalid(
+                        "region extraction contains observations from multiple analyses".into(),
+                    ));
+                }
+                if let Some(track_id) = &computed_observation.observation.track_id {
+                    track_ids.insert(track_id.clone());
+                }
+                observations.push(computed_observation.observation.clone());
+            }
+            frames.push(AnalysisFrame {
+                frame_index,
+                sample_index: source_frame.sample_index,
+                timestamp_seconds: source_frame.timestamp_seconds,
+                observations,
+                extensions: source_frame.extensions,
+            });
+        }
+        let frame_count = u64::try_from(frames.len())
+            .ok()
+            .filter(|&value| valid_integer(value))
+            .ok_or_else(|| {
+                EvaluationError::Invalid("extracted frame count exceeds format limit".into())
+            })?;
+        let EncodedAnalysis { chunks, assets } = encode_analysis_frames(&analysis_id, &frames)?;
+        let mut parameters = source_analysis.parameters.clone();
+        parameters.insert(
+            "region_extraction".into(),
+            serde_json::json!({
+                "source_analysis_id": source_analysis_id,
+                "source_node_id": source_node_id,
+                "time_start_seconds": time_start_seconds,
+                "time_end_seconds": time_end_seconds,
+                "min_frequency_hz": min_frequency_hz,
+                "max_frequency_hz": max_frequency_hz,
+            }),
+        );
+        let analysis = Analysis {
+            id: analysis_id,
+            source_id: source_analysis.source_id,
+            backend: Backend {
+                id: "spivac.region_extraction".into(),
+                version: "1".into(),
+                extensions: BTreeMap::new(),
+            },
+            parameters,
+            amplitude_convention: source_analysis.amplitude_convention,
+            timing: source_analysis.timing,
+            frame_count,
+            track_ids: track_ids.into_iter().collect(),
+            chunks,
+            extensions: source_analysis.extensions,
+        };
+        Ok(PersistableAnalysis { analysis, assets })
+    }
+
+    fn source_analysis_id(&self, target: &NodeId) -> Result<AnalysisId, EvaluationError> {
+        let mut current = target;
+        loop {
+            let node = self
+                .graph
+                .get(current)
+                .ok_or_else(|| EvaluationError::Invalid(format!("missing node {current}")))?;
+            if let Transformation::Source { analysis_id, .. } = &node.operation {
+                return Ok(analysis_id.clone());
+            }
+            current = node
+                .inputs
+                .first()
+                .ok_or_else(|| EvaluationError::Invalid(format!("missing input for {current}")))?;
+        }
+    }
+
     fn temporal_frame_count(&self, target: &NodeId) -> Result<u64, EvaluationError> {
         let mut current = target;
         loop {
@@ -578,6 +762,26 @@ impl<'a> Evaluator<'a> {
             }
         }
         let mut result = input.clone();
+        if let Transformation::ExtractRegion {
+            time_start_seconds,
+            time_end_seconds,
+            min_frequency_hz,
+            max_frequency_hz,
+            ..
+        } = operation
+        {
+            result.frames.retain(|frame| {
+                frame.timestamp_seconds >= *time_start_seconds
+                    && frame.timestamp_seconds <= *time_end_seconds
+            });
+            for frame in &mut result.frames {
+                frame.observations.retain(|observation| {
+                    observation.observation.frequency_hz >= *min_frequency_hz
+                        && observation.observation.frequency_hz <= *max_frequency_hz
+                });
+            }
+            return Ok(result);
+        }
         for frame in &mut result.frames {
             let selected = match selection {
                 Some(selection) => selected_indices(selection, frame)?,
@@ -766,7 +970,9 @@ fn operation_selection(operation: &Transformation) -> Option<&SelectionId> {
         Transformation::Filter { selection_id, .. }
         | Transformation::SetFrequency { selection_id, .. }
         | Transformation::SetAmplitude { selection_id, .. } => Some(selection_id),
-        Transformation::Source { .. } | Transformation::Freeze { .. } => None,
+        Transformation::Source { .. }
+        | Transformation::Freeze { .. }
+        | Transformation::ExtractRegion { .. } => None,
     }
 }
 
@@ -993,6 +1199,124 @@ fn quantize_to_scale(
             "scale quantization produced an invalid frequency".into(),
         ))
     }
+}
+
+struct EncodedAnalysis {
+    chunks: Vec<ChunkDescriptor>,
+    assets: BTreeMap<String, Vec<u8>>,
+}
+
+fn encode_analysis_frames(
+    analysis_id: &AnalysisId,
+    frames: &[AnalysisFrame],
+) -> Result<EncodedAnalysis, EvaluationError> {
+    encode_analysis_frames_with_limit(
+        analysis_id,
+        frames,
+        crate::session::MAX_ANALYSIS_CHUNK_BYTES,
+    )
+}
+
+fn encode_analysis_frames_with_limit(
+    analysis_id: &AnalysisId,
+    frames: &[AnalysisFrame],
+    max_chunk_bytes: u64,
+) -> Result<EncodedAnalysis, EvaluationError> {
+    if frames.is_empty() {
+        return Ok(EncodedAnalysis {
+            chunks: Vec::new(),
+            assets: BTreeMap::new(),
+        });
+    }
+
+    let mut chunks = Vec::new();
+    let mut assets = BTreeMap::new();
+    let mut first_frame = 0_u64;
+    let mut frame_count = 0_u64;
+    let mut bytes = Vec::new();
+    for frame in frames {
+        let encoded = serde_json::to_vec(frame).map_err(|error| {
+            EvaluationError::Invalid(format!("cannot encode extracted frame: {error}"))
+        })?;
+        let next_size = u64::try_from(encoded.len())
+            .ok()
+            .and_then(|length| (bytes.len() as u64).checked_add(length))
+            .and_then(|length| length.checked_add(1))
+            .ok_or_else(|| EvaluationError::Invalid("extracted chunk size overflow".into()))?;
+        if next_size > max_chunk_bytes {
+            if frame_count == 0 {
+                return Err(EvaluationError::Invalid(
+                    "an extracted frame exceeds the session chunk size limit".into(),
+                ));
+            }
+            push_analysis_chunk(
+                analysis_id,
+                first_frame,
+                frame_count,
+                std::mem::take(&mut bytes),
+                &mut chunks,
+                &mut assets,
+            )?;
+            first_frame = first_frame.checked_add(frame_count).ok_or_else(|| {
+                EvaluationError::Invalid("extracted frame count exceeds format limit".into())
+            })?;
+            frame_count = 0;
+            let frame_size = u64::try_from(encoded.len())
+                .ok()
+                .and_then(|length| length.checked_add(1))
+                .ok_or_else(|| EvaluationError::Invalid("extracted chunk size overflow".into()))?;
+            if frame_size > max_chunk_bytes {
+                return Err(EvaluationError::Invalid(
+                    "an extracted frame exceeds the session chunk size limit".into(),
+                ));
+            }
+        }
+        bytes.extend(encoded);
+        bytes.push(b'\n');
+        frame_count = frame_count.checked_add(1).ok_or_else(|| {
+            EvaluationError::Invalid("extracted frame count exceeds format limit".into())
+        })?;
+    }
+
+    if frame_count > 0 {
+        push_analysis_chunk(
+            analysis_id,
+            first_frame,
+            frame_count,
+            bytes,
+            &mut chunks,
+            &mut assets,
+        )?;
+    }
+    Ok(EncodedAnalysis { chunks, assets })
+}
+
+fn push_analysis_chunk(
+    analysis_id: &AnalysisId,
+    first_frame: u64,
+    frame_count: u64,
+    bytes: Vec<u8>,
+    chunks: &mut Vec<ChunkDescriptor>,
+    assets: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), EvaluationError> {
+    if !valid_integer(first_frame) || !valid_integer(frame_count) {
+        return Err(EvaluationError::Invalid(
+            "extracted frame count exceeds format limit".into(),
+        ));
+    }
+    let chunk_index = chunks.len();
+    let path = format!("analyses/{analysis_id}/chunk-{chunk_index}.jsonl");
+    let descriptor = ChunkDescriptor {
+        path: path.clone(),
+        first_frame,
+        frame_count,
+        byte_length: bytes.len() as u64,
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        extensions: BTreeMap::new(),
+    };
+    chunks.push(descriptor);
+    assets.insert(path, bytes);
+    Ok(())
 }
 
 #[cfg(test)]

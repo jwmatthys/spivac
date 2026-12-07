@@ -190,6 +190,24 @@ impl TransformationGraph {
                             }
                             selection_id.as_ref()
                         }
+                        Transformation::ExtractRegion {
+                            time_start_seconds,
+                            time_end_seconds,
+                            min_frequency_hz,
+                            max_frequency_hz,
+                            ..
+                        } => {
+                            if !time_start_seconds.is_finite()
+                                || !time_end_seconds.is_finite()
+                                || time_start_seconds > time_end_seconds
+                                || !nonnegative(*min_frequency_hz)
+                                || !nonnegative(*max_frequency_hz)
+                                || min_frequency_hz > max_frequency_hz
+                            {
+                                return Err(invalid("invalid spectral region bounds"));
+                            }
+                            None
+                        }
                         Transformation::Gain {
                             multiplier,
                             selection_id,

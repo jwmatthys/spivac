@@ -411,6 +411,20 @@ total cost, births, deaths, gaps, gated matches, and ambiguous or crossing
 trajectories. Confirm that replacing the analysis backend preserves the
 downstream observation/trajectory contract.
 
+## Future Work: Spectral Morphing
+
+Future spectral morphing is expected to operate on extracted analyses, not
+directly on audio files:
+
+```text
+Analysis A → Extract Region
+Analysis B → Extract Region
+Track Correspondence → Spectral Morph
+```
+
+Track correspondence and spectral-region matching remain prerequisites; this
+workflow is future work.
+
 ---
 
 ## Critical Insight

@@ -1,6 +1,6 @@
 # Core implementation status
 
-## Status: Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestone 9 complete
+## Status: Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestones 9–10 complete
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
@@ -17,28 +17,30 @@ selection-aware additive, multiplicative, exponential, and inversion frequency
 transforms through the existing graph and evaluation model. Phase 3 Milestone 8
 adds tolerance-limited quantization to six built-in scales using logarithmic
 pitch distance. Phase 4 Milestone 9 adds explicit-fundamental harmonic
-stretching and compression through the existing graph evaluator. Accepted
-foundation limitations remain listed below.
+stretching and compression through the existing graph evaluator. Phase 4
+Milestone 10 adds graph-based spectral-region extraction and materialization
+as reusable persisted analyses. Accepted foundation limitations remain listed
+below.
 
 ## Implemented
 
 | Module | Current implementation |
 | --- | --- |
-| `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command, playback, built-in scale quantization and harmonic stretch records. |
+| `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command, playback, built-in scale quantization, harmonic stretch and region extraction records. |
 | `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; track and track-set selections; observation-backed track freezes; explicit full-analysis integrity verification. |
 | `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
-| `evaluation` | Source, freeze, gain, filter, scale quantize, harmonic stretch, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
+| `evaluation` | Source, freeze, gain, filter, scale quantize, harmonic stretch, region extraction/materialization, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
 | `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
 Analysis tracks are inferred continuity, not voices or instruments. Peak
 detection reports independent frame-local observations; tracking links them
 without assigning musical meaning. Persisted tracks are represented by
 `Analysis.track_ids` and observation `track_id` references, not separate track
-records. Musical operations, playback, spectrogram rendering and UI integration
-remain unimplemented.
+records. Additional musical operations, playback, spectrogram rendering and UI
+integration remain unimplemented.
 
 ## Evaluation and caching
 
@@ -408,6 +410,35 @@ non-frequency fields, graph evaluation, and save/load. The full
 passed **182 tests**, with 3 ignored. Strict all-target no-default-features
 Clippy passed with `-D warnings`.
 
+## Phase 4 — Milestone 10: Spectral region extraction
+
+**Status: implemented and verified on Linux.** `ExtractRegion` filters graph
+frames and observations with inclusive time and frequency bounds.
+`Evaluator::extract_region` materializes the evaluated node as a standalone
+persistable analysis with local consecutive frame indices, preserved sample
+indices and timestamps, and only the track references used by retained
+observations. Empty output is valid. The returned analysis and assets can be
+added to the session, saved, loaded, integrity-verified, and evaluated through
+a new `Source` node without re-running analysis.
+
+Integration tests cover frequency-only, time-only, combined, single-frame,
+full-analysis, and empty extraction; retained tracks; save/load;
+`verify_all()`; source-graph evaluation; downstream transformation; invalid
+bounds; and preserved frame timing. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **188 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
+## Future Features
+
+These are roadmap items only; none is implemented:
+
+- Spectral Morphing — **Not Implemented**
+- Polynomial Frequency Mapping — **Not Implemented**
+- Temperament Mapping — **Not Implemented**
+- Harmonic Re-voicing — **Not Implemented**
+- Spectral Region Matching — **Not Implemented**
+
 ## Remaining work and risks
 
 1. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
@@ -444,7 +475,7 @@ Clippy passed with `-D warnings`.
 
 ## Recommended next milestone
 
-**Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestone 9 are complete.**
+**Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestones 9–10 are complete.**
 This does not claim exhaustive session-format conformance; unread-chunk
 integrity, aggregate memory use and post-check file replacement remain explicit
 limitations. Current snapshots deliberately do not detect on-disk changes
@@ -463,5 +494,6 @@ The completed analysis pipeline is:
 9. Frequency transformations — complete
 10. Scale quantization — complete
 11. Harmonic stretching and compression — complete
+12. Spectral region extraction — complete
 
 Tracks represent inferred continuity, not musical objects.

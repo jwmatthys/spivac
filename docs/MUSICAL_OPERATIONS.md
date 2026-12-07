@@ -60,6 +60,45 @@ Non-finite or non-positive resulting frequencies are rejected. The operation
 uses the existing graph evaluation and session serialization; it adds no
 analysis, tracking, or musical interpretation.
 
+#### Future FrequencyTransform Extension: Polynomial Mapping
+
+**Status: Deferred / Future Feature — Not Implemented.**
+
+Polynomial mapping is a future extension of `FrequencyTransform`. It operates
+directly on observation frequencies and, unlike `HarmonicStretch`, does not
+require harmonic analysis. Its proposed form is nonlinear spectral warping
+around a pivot frequency:
+
+```text
+x = frequency_hz - pivot_hz
+frequency_hz' = pivot_hz + a1*x + a2*x² + a3*x³ + ...
+```
+
+Potential API:
+
+```rust
+Polynomial {
+    pivot_hz: f64,
+    coefficients: Vec<f64>,
+}
+```
+
+Potential uses:
+
+- Nonlinear spectral warping
+- Bell-like spectra
+- Inharmonic timbres
+- Asymmetric frequency distortion
+- Custom spectral-space composition
+
+Classification:
+
+- `FrequencyTransform`: ✓ Polynomial Mapping
+- `HarmonicStretch`: ✗ Polynomial Mapping
+
+Polynomial mapping acts directly on frequency and assumes no harmonic series,
+fundamental frequency, or harmonic numbering.
+
 ### Scale Quantization
 
 The graph `QuantizeToScale` operation snaps an observation to its nearest
@@ -497,38 +536,33 @@ for (i, partial) in partials.iter_mut().enumerate() {
 - Analysis
 - Time range (start_seconds, end_seconds)
 - Frequency range (min_hz, max_hz)
-- Optional: smoothing at boundaries
 
 **Transformation Logic**:
 ```
-TransformOperation::ExtractRegion {
-    time_start_seconds: f32,
-    time_end_seconds: f32,
-    freq_min_hz: f32,
-    freq_max_hz: f32,
-    smooth_edges: bool,
+Transformation::ExtractRegion {
+    time_start_seconds: f64,
+    time_end_seconds: f64,
+    min_frequency_hz: f64,
+    max_frequency_hz: f64,
 }
 
-// Apply:
-let new_frames = analysis.frames
-    .iter()
-    .filter(|f| f.timestamp_seconds >= time_start && f.timestamp_seconds <= time_end)
-    .map(|f| {
-        let filtered_partials = f.partials
-            .iter()
-            .filter(|p| p.frequency_hz >= freq_min && p.frequency_hz <= freq_max)
-            .cloned()
-            .collect();
-        
-        SpectralFrame {
-            partials: filtered_partials,
-            ..f
-        }
-    })
-    .collect();
-
-// Result: new Analysis object
+// Evaluate the graph node, then materialize it:
+let extracted = evaluator.extract_region(node_id, new_analysis_id)?;
 ```
+
+The graph operation retains frames whose timestamps are within the inclusive
+time bounds and observations whose frequencies are within the inclusive
+frequency bounds. Matching frames are retained even when the frequency filter
+leaves them empty. Empty results are valid. Materialization creates a normal
+persistable `Analysis`; its local frame indices are consecutive, while source
+sample indices, timestamps, observations, and valid track references are
+preserved. Track IDs are retained only when referenced by an extracted
+observation.
+
+The caller adds the returned analysis and chunk assets to the session, adds a
+`Source` node for the new analysis, and saves the session. The extracted
+analysis can then be loaded, checked with `AnalysisStore::verify_all()`, and
+used by graph operations without re-running analysis on the source audio.
 
 **User Interaction**:
 1. Load analysis
@@ -546,65 +580,33 @@ let new_frames = analysis.frames
 
 ---
 
-### 10. Spectral Morphing
+### 10. Future Operation: Spectral Morphing
 
-**Musical Purpose**: Smoothly interpolate between two spectral states over time.
+**Status: Deferred / Not Implemented.**
 
-**Data Requirements**:
-- Analysis1 (source)
-- Analysis2 (target)
-- Interpolation method (frequency, amplitude, both)
-- Time curve (linear, exponential, spline)
+Spectral morphing would transform one extracted analysis into another by
+interpolating frequency and amplitude, with optional spectral-envelope
+interpolation, using explicit correspondence mappings. This is intended to
+support spectral-composition techniques similar to Gérard Murail's
+*Gondwana*, where one timbral structure gradually transforms into another.
 
-**Transformation Logic**:
-```
-TransformOperation::Morph {
-    source_analysis: AnalysisId,
-    target_analysis: AnalysisId,
-    duration_seconds: f32,
-    morph_type: MorphType,
-    curve: EasingCurve,
-}
+Potential workflow:
 
-pub enum MorphType {
-    Frequency,       // Morph frequencies only
-    Amplitude,       // Morph amplitudes only
-    Both,            // Morph both
-}
-
-pub enum EasingCurve {
-    Linear,
-    EaseInQuad,
-    EaseOutQuad,
-    EaseInOutCubic,
-    Custom(Vec<f32>),
-}
-
-// Algorithm:
-// 1. Align frames from source and target
-// 2. For each frame t in [0, duration]:
-//    - alpha = t / duration
-//    - ease alpha through curve
-//    - interpolate frequencies/amplitudes
-//    - create intermediate frame
+```text
+Analysis A → Region Extraction
+Analysis B → Region Extraction
+Track Correspondence → Spectral Morph
 ```
 
-**User Interaction**:
-1. Load two analyses (or use same analysis at different freeze points)
-2. Choose morph parameters (frequency, amplitude, or both)
-3. Set duration (e.g., 3 seconds)
-4. Choose easing curve
-5. Preview plays morphed transition
-6. Apply to create new Analysis spanning both states
+Prerequisites:
 
-**Domain Model Impact**:
-- Morphing Analysis references two source Analyses
-- Morphed frame is computed on-demand or cached
-- Requires temporal alignment (dynamic time warping)
+- Region Extraction (implemented)
+- Track Correspondence (not implemented)
+- Spectral Region Matching (not implemented)
 
-**Musical Example**:
-- Morph from voice → bell = timbral transformation
-- Morph from chord1 → chord2 = harmonic journey
+Morphing must operate on extracted analyses, not directly on audio files.
+The operation and its correspondence, alignment, interpolation, and result
+model remain future work.
 
 ---
 
@@ -826,7 +828,7 @@ These are built from simpler operations:
 9. Probabilistic Selection ← variation/ensemble
 10. Harmonic Re-voicing ← timbre transformation
 11. Temperament Mapping ← advanced tuning
-12. Spectral Morphing ← complex interpolation
+12. Spectral Morphing (future / not implemented) ← complex interpolation
 13. Generative Processes ← algorithmic composition
 
 ---

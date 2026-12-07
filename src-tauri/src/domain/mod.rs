@@ -410,6 +410,14 @@ pub enum Transformation {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         extensions: Extensions,
     },
+    ExtractRegion {
+        time_start_seconds: f64,
+        time_end_seconds: f64,
+        min_frequency_hz: f64,
+        max_frequency_hz: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
     Gain {
         multiplier: f64,
         #[serde(deserialize_with = "required_option")]

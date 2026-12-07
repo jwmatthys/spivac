@@ -37,6 +37,41 @@ fn frequency(view: &ComputedView) -> f64 {
 }
 
 #[test]
+fn extracted_frames_are_split_into_consecutive_size_limited_chunks() {
+    let analysis_id = AnalysisId::new("extracted").expect("analysis ID");
+    let frames = (0..3)
+        .map(|frame_index| AnalysisFrame {
+            frame_index,
+            sample_index: frame_index * 100,
+            timestamp_seconds: frame_index as f64 * 0.01,
+            observations: Vec::new(),
+            extensions: Extensions::new(),
+        })
+        .collect::<Vec<_>>();
+
+    let EncodedAnalysis { chunks, assets } =
+        encode_analysis_frames_with_limit(&analysis_id, &frames, 100).expect("encode chunks");
+
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|chunk| (chunk.first_frame, chunk.frame_count))
+            .collect::<Vec<_>>(),
+        vec![(0, 1), (1, 1), (2, 1)]
+    );
+    assert_eq!(assets.len(), 3);
+    for (index, chunk) in chunks.iter().enumerate() {
+        let bytes = assets.get(&chunk.path).expect("chunk asset");
+        assert!(bytes.len() <= 100);
+        assert_eq!(chunk.byte_length, bytes.len() as u64);
+        let frame: AnalysisFrame =
+            serde_json::from_slice(bytes.strip_suffix(b"\n").expect("newline")).expect("frame");
+        assert_eq!(frame.frame_index, index as u64);
+    }
+}
+
+#[test]
 fn transpose_by_fifth_preserves_identity() {
     let result = evaluate(Transformation::Transpose {
         unit: TransposeUnit::Semitones,
