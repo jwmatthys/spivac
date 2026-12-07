@@ -618,33 +618,74 @@ range `[0, 1]`. It is descriptive metadata only and is not a probability or a
 claim of correctness. Correspondence sets and their gates are saved with the
 session and validated against the referenced analyses and track IDs.
 
-### 11. Future Operation: Spectral Morphing
+### 11. Spectral Region Matching
 
-**Status: Deferred / Not Implemented.**
+**Status: Implemented.** `CreateRegionMatch` summarizes how two persisted
+analyses relate using a saved `CorrespondenceSet`. It takes source and target
+analysis nodes plus the graph node that created that set, and produces a
+persisted `RegionMatch`. The set must already be in the session; matching
+relationships are reused rather than recomputed.
 
-Spectral morphing would transform one extracted analysis into another by
-interpolating frequency and amplitude, with optional spectral-envelope
-interpolation, using explicit correspondence mappings. This is intended to
-support spectral-composition techniques similar to Gérard Murail's
-*Gondwana*, where one timbral structure gradually transforms into another.
+A `RegionMatch` stores the source/target analysis IDs, correspondence-set ID,
+the exact matched track references, matched and unmatched track counts, and
+descriptive statistics. The average frequency difference is the mean absolute
+difference between the paired tracks' arithmetic mean frequencies. The
+average duration ratio is the mean of the larger-to-smaller duration ratios;
+two zero-duration tracks have a ratio of `1`. Matched duration is the sum of
+the shorter duration in each matched pair. Matched observation count includes
+observations from both analyses belonging to matched tracks. When there are no
+matches, the two averages are `null`, and duration and observation count are
+zero.
 
-Potential workflow:
+Empty analyses and fully unmatched analyses are valid. Region matching does
+not modify observations, tracks, frequencies, amplitudes, or the correspondence
+set. Results are saved in the session and can be evaluated without the original
+audio files.
+
+### 13. Spectral Morphing
+
+**Status: Implemented.** `CreateSpectralMorph` consumes two analysis source
+nodes and a persisted `RegionMatch`, and materializes a new persistable
+analysis. The graph operation requires `morph_amount` in `[0, 1]`; the
+RegionMatch must refer to the same ordered source and target analyses. It uses
+the recorded track pairs and does not recompute correspondence.
+
+Workflow:
 
 ```text
 Analysis A → Region Extraction
 Analysis B → Region Extraction
-Track Correspondence → Spectral Morph
+Track Correspondence → Spectral Region Matching → Spectral Morph(morph_amount)
 ```
 
-Prerequisites:
+For `morph_amount = 0` or `1`, the output contains the exact observations and
+frames of the source or target, respectively, with fresh observation and track
+IDs. For intermediate values:
 
-- Region Extraction (implemented)
-- Track Correspondence (implemented; explicit relationships, not identity)
-- Spectral Region Matching (not implemented)
+- Matched tracks interpolate frequency and amplitude linearly. Observations
+  are aligned by normalized track position; the output count is the larger of
+  the two input track counts, and each track is linearly resampled to that
+  count.
+- Matched timestamps are linearly interpolated. The output frame timeline is
+  the ordered union of input frame timestamps and interpolated timestamps;
+  equal timestamps share an output frame. Sample indices are rounded from
+  timestamp times the source sample rate.
+- Unmatched source and target tracks fade by `1 - morph_amount` and
+  `morph_amount`. Untracked observations use the same fade behavior.
+- Intermediate phase values are unset; phase is not interpolated. Endpoint
+  observations preserve their original phase values.
 
-Morphing must operate on extracted analyses, not directly on audio files.
-The operation and its correspondence, alignment, interpolation, and result
-model remain future work.
+The output is a normal persisted `Analysis` with `spivac.spectral_morph`
+backend metadata and source, target, RegionMatch, amount, and alignment
+parameters. It can be saved, loaded, checked with `verify_all()`, and added as
+a source node for later graph operations. No WAV file or reanalysis is
+required. Endpoint output preserves the selected input's timing metadata;
+intermediate output uses the source timing metadata and sample rate.
+Correspondence remains descriptive and does not imply track identity or
+musical meaning.
+
+Spectral-envelope morphing, polynomial frequency mapping, temperament
+mapping, harmonic re-voicing, and modal morphing remain future work.
 
 ---
 
@@ -866,7 +907,7 @@ These are built from simpler operations:
 9. Probabilistic Selection ← variation/ensemble
 10. Harmonic Re-voicing ← timbre transformation
 11. Temperament Mapping ← advanced tuning
-12. Spectral Morphing (future / not implemented) ← complex interpolation
+12. Spectral Morphing ← track-interpolated cross-analysis transformation
 13. Generative Processes ← algorithmic composition
 
 ---

@@ -59,6 +59,7 @@ id_type!(
     SourceId,
     AnalysisId,
     CorrespondenceSetId,
+    RegionMatchId,
     ObservationId,
     TrackId,
     NodeId,
@@ -193,6 +194,44 @@ pub struct CorrespondenceSet {
     pub correspondence: TrackCorrespondence,
     pub max_mean_frequency_difference_hz: f64,
     pub max_duration_ratio: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackCorrespondenceRef {
+    pub source_track_id: TrackId,
+    pub target_track_id: TrackId,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionMatchStatistics {
+    #[serde(deserialize_with = "required_option")]
+    pub average_frequency_difference_hz: Option<f64>,
+    #[serde(deserialize_with = "required_option")]
+    pub average_duration_ratio: Option<f64>,
+    pub matched_duration_seconds: f64,
+    pub matched_observation_count: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionMatch {
+    pub id: RegionMatchId,
+    pub source_analysis_id: AnalysisId,
+    pub target_analysis_id: AnalysisId,
+    pub correspondence_set_id: CorrespondenceSetId,
+    pub track_correspondences: Vec<TrackCorrespondenceRef>,
+    pub matched_track_count: u64,
+    pub unmatched_source_track_count: u64,
+    pub unmatched_target_track_count: u64,
+    pub statistics: RegionMatchStatistics,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: Extensions,
 }
@@ -347,6 +386,7 @@ pub enum MaterialKind {
     Temporal,
     Static,
     Correspondence,
+    RegionMatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +495,18 @@ pub enum Transformation {
         correspondence_set_id: CorrespondenceSetId,
         max_mean_frequency_difference_hz: f64,
         max_duration_ratio: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    CreateRegionMatch {
+        region_match_id: RegionMatchId,
+        correspondence_set_id: CorrespondenceSetId,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    CreateSpectralMorph {
+        region_match_id: RegionMatchId,
+        morph_amount: f64,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         extensions: Extensions,
     },
@@ -690,6 +742,8 @@ pub struct Session {
     pub analyses: Vec<Analysis>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub correspondence_sets: Vec<CorrespondenceSet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub region_matches: Vec<RegionMatch>,
     pub nodes: Vec<TransformationNode>,
     pub selections: Vec<Selection>,
     pub layer_revisions: Vec<LayerRevision>,

@@ -249,6 +249,13 @@ fn operation_and_selection_variant_fields_are_required() {
             }),
         ),
         (
+            "create_region_match",
+            json!({
+                "region_match_id":"region_match_1",
+                "correspondence_set_id":"correspondence_1"
+            }),
+        ),
+        (
             "set_frequency",
             json!({"frequency_hz":440.0,"selection_id":"sel1"}),
         ),
@@ -410,15 +417,16 @@ fn frame_and_observation_fields_are_required_and_nullable_fields_are_explicit() 
 }
 
 #[test]
-fn correspondence_registry_defaults_empty_for_older_manifests() {
+fn relationship_registries_default_empty_for_older_manifests() {
     let (value, _) = example();
     assert!(value.get("correspondence_sets").is_none());
+    assert!(value.get("region_matches").is_none());
     let session: Session = serde_json::from_value(value).expect("legacy manifest");
     assert!(session.correspondence_sets.is_empty());
-    assert!(serde_json::to_value(session)
-        .expect("serialize session")
-        .get("correspondence_sets")
-        .is_none());
+    assert!(session.region_matches.is_empty());
+    let serialized = serde_json::to_value(session).expect("serialize session");
+    assert!(serialized.get("correspondence_sets").is_none());
+    assert!(serialized.get("region_matches").is_none());
 }
 
 #[test]

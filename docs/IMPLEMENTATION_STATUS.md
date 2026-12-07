@@ -1,6 +1,6 @@
 # Core implementation status
 
-## Status: Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestones 9–11 complete
+## Status: Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestones 9–12 complete
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
@@ -22,19 +22,20 @@ Milestone 10 adds graph-based spectral-region extraction and materialization
 as reusable persisted analyses. Phase 4 Milestone 11 adds deterministic
 Hungarian track correspondence between distinct analyses, persisted as
 session-level correspondence sets. Accepted foundation limitations remain
-listed below.
+listed below. Phase 4 Milestone 12 summarizes two analyses and their persisted
+track correspondence in a reusable `RegionMatch`.
 
 ## Implemented
 
 | Module | Current implementation |
 | --- | --- |
-| `domain` | Typed IDs and serializable session, analysis, track correspondence, selection, graph, revision, command, playback, built-in scale quantization, harmonic stretch and region extraction records. |
-| `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, persisted correspondence sets, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
+| `domain` | Typed IDs and serializable session, analysis, track correspondence, region match, selection, graph, revision, command, playback, built-in scale quantization, harmonic stretch and region extraction records. |
+| `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, persisted correspondence sets and region matches, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; track and track-set selections; observation-backed track freezes; explicit full-analysis integrity verification. |
 | `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
-| `graph` | DAG, topological order, node and selection-reference validation, cycle detection, parameter validation and two-analysis correspondence nodes. |
+| `graph` | DAG, topological order, node and selection-reference validation, cycle detection, parameter validation, two-analysis correspondence nodes and three-input region-match nodes. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
-| `evaluation` | Source, freeze, gain, filter, scale quantize, harmonic stretch, region extraction/materialization, track correspondence, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
+| `evaluation` | Source, freeze, gain, filter, scale quantize, harmonic stretch, region extraction/materialization, track correspondence, region matching, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
 | `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
 Analysis tracks are inferred continuity, not voices or instruments. Peak
@@ -455,15 +456,66 @@ The full `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
 suite passed **195 tests**, with 3 ignored. Strict all-target no-default-
 features Clippy passed with `-D warnings`.
 
+## Phase 4 — Milestone 12: Spectral region matching
+
+**Status: implemented.** `CreateRegionMatch` consumes two analysis sources and
+the graph node for a persisted `CorrespondenceSet`; it emits a persisted
+`RegionMatch` without recomputing track relationships or modifying either
+analysis. The result retains the exact track-pair references and records
+matched/unmatched track counts, average paired-track mean-frequency
+difference, average duration ratio, matched duration, and matched observation
+count. Matched duration sums the shorter duration of each pair; observation
+count includes matched-track observations from both analyses. With no matches,
+averages are `null` and the duration and observation count are zero.
+
+Empty or fully unmatched analyses are valid. Session validation checks the
+region match against its graph operation, analyses, correspondence set, track
+references, counts, and finite statistics. Integration tests cover identical
+and partial matches, unmatched tracks on either side, empty analyses,
+determinism, graph evaluation, save/load, `verify_all()`, and invalid
+relationships. Spectral Morphing consumes the persisted `RegionMatch` without
+recomputing track relationships.
+
+The full `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+suite passed **199 tests**, with 3 ignored. Strict all-target
+no-default-features Clippy passed with `-D warnings`.
+
+## Phase 4 — Milestone 13: Spectral morphing
+
+**Status: implemented.** `CreateSpectralMorph` consumes two analysis sources
+and a persisted `RegionMatch`, validates that all three inputs refer to the
+same ordered analyses, and materializes a new persistable `Analysis`. It uses
+the recorded track pairs without recomputing correspondence and accepts only
+finite `morph_amount` values in `[0, 1]`.
+
+Matched tracks are aligned by normalized observation position and linearly
+resampled to the larger input track length. Frequency, amplitude, and matched
+timestamps are linearly interpolated. Unmatched tracks and untracked
+observations fade by `1 - morph_amount` on the source side and
+`morph_amount` on the target side. At either endpoint the result contains the
+selected input's observations and frames; output observation and track IDs are
+fresh. Intermediate phase values are unset. The output is stored as a normal
+analysis with morph provenance in its parameters, so it can be saved, loaded,
+verified with `verify_all()`, and used as a new graph source.
+
+Integration tests cover endpoints, midpoint values, unequal track lengths,
+matched and unmatched tracks, empty analyses and matches, deterministic
+materialization, invalid parameters and inputs, persistence, integrity
+verification, and evaluation from the persisted output.
+
 ## Future Features
 
 These are roadmap items only; none is implemented:
 
-- Spectral Morphing — **Not Implemented**
+- Spectral Envelope Morphing — **Not Implemented**
 - Polynomial Frequency Mapping — **Not Implemented**
 - Temperament Mapping — **Not Implemented**
 - Harmonic Re-voicing — **Not Implemented**
-- Spectral Region Matching — **Not Implemented**
+- Modal Morphing — **Not Implemented**
+
+The full `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+suite passed **201 tests**, with 3 ignored. Strict all-target
+no-default-features Clippy passed with `-D warnings`.
 
 ## Remaining work and risks
 
@@ -522,5 +574,6 @@ The completed analysis pipeline is:
 11. Harmonic stretching and compression — complete
 12. Spectral region extraction — complete
 13. Track correspondence — complete
+14. Spectral region matching — complete
 
 Tracks represent inferred continuity, not musical objects.

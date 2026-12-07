@@ -411,20 +411,20 @@ total cost, births, deaths, gaps, gated matches, and ambiguous or crossing
 trajectories. Confirm that replacing the analysis backend preserves the
 downstream observation/trajectory contract.
 
-## Future Work: Spectral Morphing
+## Phase 4: Spectral Morphing
 
-Future spectral morphing is expected to operate on extracted analyses, not
-directly on audio files:
+Spectral morphing operates on extracted analyses, not directly on audio files:
 
 ```text
 Analysis A → Extract Region
 Analysis B → Extract Region
-Track Correspondence → Spectral Morph
+Track Correspondence → Spectral Region Matching → Spectral Morph
 ```
 
-Track Correspondence is implemented as an explicit relationship between
-distinct analyses. Spectral-region matching and the morphing workflow remain
-future work.
+Track Correspondence, Spectral Region Matching, and Spectral Morphing are
+implemented as explicit relationship and transformation layers over extracted
+analyses. Morphing consumes a persisted `RegionMatch`, uses its recorded track
+pairs, and materializes a new persistable analysis.
 
 ---
 
