@@ -13,13 +13,13 @@ below are **Implemented**, **Partially Implemented**, and **Not Implemented**.
 | Extension preservation | Partially Implemented: unknown values survive archive round-trip at many nested locations; all operation parameters, live rules, source-location variants and captured track members additionally have serde-only round trips. Commands and all combinations have not been independently archive-round-tripped. |
 | Analysis chunks: order, ranges, byte count and SHA-256 | Partially Implemented: multi-chunk round trip, gaps, overlap, order, missing descriptors/assets and bad digest are tested. Two individually valid but mutually inconsistent chunks are rejected by `verify_all()` for duplicate observations and reversed timestamps. Scoped reads do **not** check untouched chunks or cross-chunk invariants; a successful open is not a full integrity scan. |
 | Graph, layer, project, branch, history and comparison references | Partially Implemented: broken graph/branch/slot references, cycles and history behavior are covered, as are save/load and branch/redo integration; the complete combinatorial matrix and multi-layer shared-analysis scenario remain unverified. |
-| Relative and absolute source URIs | Partially Implemented: documented URI-reference subset and native resolution behavior below are verified on Linux and Windows. Current-revision macOS behavior remains unverified. Some legal URI syntax is intentionally rejected as ambiguous. |
-| Missing, changed or inaccessible linked source; relink and consent | Partially Implemented: status, digest verification, relink and save/reload behavior are tested on Linux and Windows. Current-revision macOS behavior remains unverified. APIs cannot enforce consent; the caller must authorize before inspection/relink. Inspection returns a path/status, not a held open handle, so replacement after verification remains possible. |
+| Relative and absolute source URIs | Partially Implemented: documented URI-reference subset and native resolution behavior below are verified on Linux, Windows and current-revision macOS. Some legal URI syntax is intentionally rejected as ambiguous. |
+| Missing, changed or inaccessible linked source; relink and consent | Partially Implemented: status, digest verification, relink and save/reload behavior are tested on Linux, Windows and current-revision macOS. APIs cannot enforce consent; the caller must authorize before inspection/relink. Inspection returns a path/status, not a held open handle, so replacement after verification remains possible. |
 | Embedded audio and assets | Partially Implemented: required archive entries and stored-asset length/hash are checked when read or saved; adversarial embedded-source cases need broader tests. |
 | Resource limits | Partially Implemented: manifest and individual uncompressed chunks have 64 MiB limits; archive entries are limited to 100,000; save bounds an asset by its declared length; the compressed archive snapshot is limited to 512 MiB. Unit and sparse-file tests cover the snapshot boundary and rejection. Aggregate process-memory limits, compression-ratio limits and broader hostile-archive stress tests remain unverified. These implementation limits can reject otherwise valid format files. |
 | Unsupported semantics and migrations | Partially Implemented: unknown core fields/versions are rejected; original destination survives tested save failure. Migration and read-only inspection are not implemented and migration-failure behavior is untested. |
 | Disposable caches, no implicit analysis | Partially Implemented: tested core evaluation and stored-analysis reload do not invoke an analysis engine. Cache fingerprints identify immutable in-memory snapshots; disk changes are observed only after reload. Concurrent capture and full format conformance remain unverified. See [CACHE_VALIDATION_REPORT.md](CACHE_VALIDATION_REPORT.md). |
-| Native cross-platform source handling | Partially Implemented: the expanded suite is verified on Linux and native Windows for this revision. Native macOS verification of this revision remains outstanding; previous baseline CI does not cover the current snapshot and URI changes. |
+| Native cross-platform source handling | Partially Implemented: the expanded suite is verified on Linux, native Windows and native macOS for this revision. The remaining limitations below are format and implementation coverage gaps, not a current macOS platform-test gap. |
 
 ## Linked source URI and relink policy
 
@@ -42,8 +42,8 @@ below are **Implemented**, **Partially Implemented**, and **Not Implemented**.
 
 This table states implementation behavior, not a claim that every URI form
 accepted by a general URI-reference parser is implemented. Remote sources are
-explicitly outside the format. Native Windows behavior is verified below;
-current-revision macOS behavior remains unverified.
+explicitly outside the format. Native Windows and current-revision macOS
+behavior are verified below.
 
 ### Source-access contract
 
@@ -86,8 +86,17 @@ saving them.
   absolute URI paths. Encoded `..` is not rejected: it is decoded and
   normalized as a dot segment, matching the format's explicit allowance for
   parent-directory links; it may resolve outside the session directory.
-- **Still unverified:** current-revision native macOS results are unavailable.
-  Historical CI and numerical-golden results cover earlier commits only.
+- **Verified locally on native Apple Silicon macOS (2026-12-07):** all 11
+  `source_links` tests pass. Normal and parent-directory relative paths,
+  literal and encoded `..` normalization, `file:///...` and
+  `file://localhost/...` resolution, all four encoded separator spellings
+  (`%2F`, `%2f`, `%5C`, `%5c`), source status reporting, digest-checked
+  relinking and save/reload persistence passed. The platform-specific
+  POSIX-colon filename test ran; Windows-only rejection tests do not compile
+  on macOS.
+- **Remaining verification scope:** native macOS source-link behavior for the
+  tested cases is verified. Historical CI and numerical-golden results cover
+  earlier commits only; they are not current-revision macOS evidence.
 - **Implementation limitation:** non-native absolute paths and selected
   URI forms are rejected, with platform behavior stated above. Encoded path
   separators are invalid by the explicit specification decision. The core

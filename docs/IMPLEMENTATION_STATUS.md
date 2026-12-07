@@ -1,13 +1,13 @@
 # Core implementation status
 
-## Status: Windows verified; current-revision macOS verification outstanding
+## Status: Foundation complete; Phase 2 Milestone 1 implemented
 
-The core supports saved analyses, transformation evaluation, non-destructive
-workspace history and branch round trips without an analysis engine. The
-current tests exercise the requested end-to-end flow locally, but the
-accepted session and caching specifications have not yet been completely
-verified or implemented. Do not start analysis-engine work on the strength
-of these tests alone.
+The persisted-session core supports saved analyses, transformation
+evaluation, non-destructive workspace history and branch round trips. The
+foundation platform gate passed native Apple Silicon core, source-link, strict
+Clippy and Tauri DMG validation. Phase 2 Milestone 1 adds WAV loading and raw
+FFT analysis-frame generation; accepted foundation limitations remain listed
+below.
 
 ## Implemented
 
@@ -16,13 +16,15 @@ of these tests alone.
 | `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command and playback records. |
 | `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; explicit full-analysis integrity verification. |
+| `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing and deterministic raw-spectrum frame generation. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
 | `evaluation` | Source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation; scoped temporal frames; captured and live selections; shareable disposable result cache. |
 | `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
-Analysis tracks are inferred continuity, not voices or instruments. No new
-analysis, FFT, playback, spectrogram or UI implementation is included.
+Analysis tracks are inferred continuity, not voices or instruments. Peak
+detection, partial tracking, musical operations, playback, spectrogram
+rendering and UI integration remain unimplemented.
 
 ## Evaluation and caching
 
@@ -81,6 +83,37 @@ x86_64-pc-windows-msvc` invocation was rejected by npm 12 with
 (2,701,138 bytes). The full app build emitted three Rust warnings; the
 requested strict no-default-features Clippy command emitted none.
 
+**Verified locally on native Apple Silicon macOS (2026-12-07):** macOS
+27.2.1, arm64 / `aarch64-apple-darwin`; rustc 1.99.0
+(`b940084d7`, 2026-09-28), Cargo 1.99.0 (`5f94df478`, 2026-08-27),
+Node 24.21.0, npm 12.2.1; installed Rust target
+`aarch64-apple-darwin`.
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+passed with 135 passed, 3 ignored, 0 failed (138 discovered, including the
+0-test doc-test target). The separately requested `source_links` command
+passed all 11 tests. Strict no-default-features all-target Clippy passed
+with `-D warnings`. The first invocation reported that `cargo-clippy` was
+missing; after `rustup component add clippy`, rerunning the exact command
+passed.
+
+The Windows baseline is 136 passed, 3 ignored. The one-test difference is
+platform-conditional, not a missing macOS test: macOS runs the single
+`#[cfg(unix)] percent_encoded_colon_addresses_posix_filename` test, while
+Windows runs `windows_rejects_colon_and_backslash_in_relative_path_segments`
+and `windows_rejects_non_native_and_ambiguous_absolute_paths` in its place.
+The other source-link tests, including URI separator rejection and relinking,
+passed on macOS.
+
+`npm ci` succeeded. `npm run build -- --target aarch64-apple-darwin`
+succeeded without a fallback command and generated
+`src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/spivac_0.1.0_aarch64.dmg`
+(3,906,502 bytes; 3.73 MiB). `hdiutil verify` reported a valid image. The
+mounted `spivac.app/Contents/MacOS/spivac` and the release executable both
+identified as Mach-O 64-bit arm64. `npm ci` reported two dependency audit
+advisories (one moderate, one high); install-script warnings noted blocked
+esbuild and fsevents scripts. The app build emitted the existing bundle
+identifier warning (`com.spivac.app` ends in `.app`) and three Rust warnings.
+
 The numerical golden test passed on Linux, Windows and macOS for committed
 baseline `b107103`. The core-test steps for commit `f981344` passed on Linux,
 Windows and macOS in [CI run 47629843002](https://github.com/jwmatthys/spivac/actions/runs/47629843002).
@@ -106,54 +139,101 @@ steady-state memory or performance guarantees. Workload, cache statistics,
 limitations and reproduction steps are in
 [CACHE_VALIDATION_REPORT.md](CACHE_VALIDATION_REPORT.md).
 
+## Phase 2 — Milestone 1: WAV loading and frame generation
+
+**Status: implemented and verified on native Apple Silicon macOS.** The
+platform-independent `analysis_engine` API uses `hound` for WAV decoding and
+`rustfft` for forward transforms. It accepts mono and stereo WAV files with
+16-, 24- or 32-bit integer PCM and 32-bit IEEE float, preserves positive sample
+rates, and downmixes stereo by averaging channels. Integer PCM is scaled by
+`2^(bits_per_sample - 1)`; finite float samples are preserved without clipping.
+
+`AnalysisParameters` defaults to an FFT size of 2048, hop size of 512 and a
+periodic Hann window, `w[n] = 0.5 * (1 - cos(2*pi*n/N))`. Frames use complete
+windows only: for `M` samples, FFT size `N` and hop `H`, frame count is zero
+when `M < N`, otherwise `1 + floor((M - N) / H)`. Frame `i` starts at sample
+offset `i * H`; timestamp is `sample_offset / sample_rate`. Each frame stores
+the unnormalized complex bins from DC through Nyquist (`N/2 + 1` bins), along
+with its index, offset, timestamp, FFT/hop sizes and sample rate. The reusable
+engine retains its rustfft planner and work buffer. No peak extraction or
+tracking is performed.
+
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+passed: **146 passed, 3 ignored, 0 failed**. This includes 10 WAV/frame
+integration tests and the periodic-Hann unit test. Strict all-target
+no-default-features Clippy passed with `-D warnings`; rustfmt checks passed.
+
+The repeatable `analysis_frames` benchmark creates deterministic mono 16-bit,
+48 kHz, 440 Hz WAV files; the measured load interval covers WAV decode, and the
+analysis interval covers frame generation using the default parameters. Each
+measurement below is a single direct executable run after compilation. The
+retained-data estimate sums decoded sample capacity, frame-vector capacity and
+spectral-bin capacities. Peak RSS is from `/usr/bin/time -l`; it includes
+process/runtime and temporary-file overhead, but excludes Cargo compilation.
+These are local observations, not performance guarantees.
+
+| WAV duration | Frames | Load (ms) | Frame generation (ms) | Retained data (bytes) | Peak RSS (bytes) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 s | 934 | 4.327 | 6.864 | 9,646,048 | 18,087,936 |
+| 60 s | 5,622 | 14.894 | 22.843 | 58,025,184 | 79,413,248 |
+| 5 min | 28,122 | 68.179 | 128.475 | 290,225,184 | 373,833,728 |
+
+Build the benchmark with
+`cargo bench --manifest-path src-tauri/Cargo.toml --bench analysis_frames --no-run`,
+then run the reported executable under `/usr/bin/time -l` with `10`, `60` or
+`300` as its sole argument to reproduce a case. The benchmark build completed;
+it also reported three warnings in existing legacy `analysis`, `io` and
+`transform` modules. The strict no-default-features Clippy command above
+reported no warnings.
+
 ## Remaining work and risks
 
-1. **Verification blocker:** run the current core and source-link tests on
-   native macOS. Current-revision core tests, Windows-specific URI behavior,
-   strict Clippy and the Windows installer build passed on native Windows.
-   The older macOS baseline runs do not cover the current URI, relink,
-   snapshot and cache-identity changes.
-2. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
+1. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
    process-wide memory budget. Multiple snapshots, decoded chunks and
    caller-held views can collectively exceed available memory. Large archive
    files above the cap are deliberately rejected.
-3. **Accepted source-access limitation:** the core documents caller
+2. **Accepted source-access limitation:** the core documents caller
    authorization and hashes bytes from an open file handle during inspection
    or relink. It returns a path/status, not a durable verified handle; a
    consumer must reopen and verify the actual handle it reads. No UI or source
    consumer is included in this phase.
-4. Session open does not verify unread chunk contents or cross-chunk
+3. Session open does not verify unread chunk contents or cross-chunk
    invariants. Full integrity requires explicit `AnalysisStore::verify_all()`.
    ZIP64/encryption/BOM adversarial cases and aggregate hostile archive
    workloads remain outside the verified matrix.
-5. The cache uses a linear LRU lookup and reserializes dependency paths on
+4. The cache uses a linear LRU lookup and reserializes dependency paths on
    requests. It does not deduplicate concurrent in-flight jobs, cancel stale
    work, enforce worker backpressure or account for all allocations held by
    active callers. `AnalysisStore`'s public chunk cache is not independently
    budgeted. Large chunks, whole-view evaluation and long graph paths still
    need broader profiling and stronger memory controls.
-6. The initial fingerprint costs O(archive size) once per `AnalysisStore`.
+5. The initial fingerprint costs O(archive size) once per `AnalysisStore`.
    A concurrent rewrite during capture is not synchronized into a
    transactional filesystem snapshot. External changes after capture are not
    detected until reload. SHA-256 is an integrity check, not authentication.
-7. Expand multi-layer, live-selection and multi-platform integration tests.
+6. Expand multi-layer, live-selection and multi-platform integration tests.
    The documented numerical golden cases passed on all three platforms at
    the committed baseline, but broader cases and discrete boundary decisions
    need verification.
-8. The synthetic scale tests use a single project head for their alternating
+7. The synthetic scale tests use a single project head for their alternating
    branches and only frozen graph outputs. Larger distinct branch histories,
    long paths, full-timeline operations, concurrency and real-world audio
    data require additional testing.
 
-## Recommended next phase
+## Recommended next milestone
 
-**Decision: NO**, the foundation is not complete: current-revision native
-macOS verification remains a blocker. Native Windows validation now passes.
-The bounded snapshot policy and core source-access contract are implemented,
-and Session Format 1.0 explicitly rejects percent-encoded path separators.
-Unread-chunk integrity, aggregate memory use, and post-check file replacement
-are explicit limitations, not claims of verified behavior.
-Current snapshots deliberately do not detect on-disk changes until reload. Once the exit
-criteria are met, the requested order is WAV loading, rustfft, peak detection,
-then Hungarian tracking. Tracks represent inferred continuity, not musical
-objects.
+**Foundation remains complete; Phase 2 Milestone 1 is complete.** This does
+not claim exhaustive session-format conformance; unread-chunk integrity,
+aggregate memory use and post-check file replacement remain explicit
+limitations. Current snapshots deliberately do not detect on-disk changes
+until reload.
+
+Continue analysis-engine work in the documented order:
+
+1. WAV loading — complete
+2. `rustfft` integration — complete
+3. Analysis-frame generation — complete
+4. Peak detection
+5. Hungarian tracking
+
+Tracks represent inferred continuity, not musical objects.

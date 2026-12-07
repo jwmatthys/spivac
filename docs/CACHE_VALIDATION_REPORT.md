@@ -204,5 +204,30 @@ reload-after-mutation tests also passed on Windows. The direct hash-count
 and timing measurements above were historical Linux instrumentation, not
 repeated on Windows; current Windows evidence is the implementation's
 one-time fingerprint mechanism and passing regression tests, not a new
-platform-specific performance measurement. Current-revision native macOS
-verification remains outstanding.
+platform-specific performance measurement.
+
+## Native Apple Silicon macOS verification (2026-12-07)
+
+Environment: macOS 27.2.1 arm64, rustc/Cargo 1.99.0, target
+`aarch64-apple-darwin`. The no-default-features suite passed with 135 passed,
+3 ignored and 0 failed; the native `source_links` suite passed all 11 tests.
+Strict all-target no-default-features Clippy passed with `-D warnings`.
+
+The core run passed regression tests for immutable snapshots, cached
+same-size/same-mtime corruption, reload rejection, snapshot replacement, and
+content-based cache identity independent of file size or modification time.
+In particular,
+`cached_snapshot_survives_same_size_corruption_and_reload_rejects_it`,
+`cached_chunk_survives_same_size_corruption_and_reload_rejects_it`,
+`scoped_snapshot_survives_replacement_and_reload_rejects_it`, and
+`new_snapshot_uses_archive_content_not_size_or_mtime_for_cache_identity`
+passed. The suite also passed tests showing loaded snapshots remain usable
+after archive removal and snapshot assets can still be saved after on-disk
+archive changes. A reload rejects changed/corrupt archives rather than
+silently using the earlier cache identity.
+
+The source-link tests passed digest-verified relinking and save/reload
+persistence. These results verify current snapshot immutability and reload
+semantics on native macOS; they are correctness checks, not new performance
+measurements. The historical Linux timings above remain platform-specific
+observations.
