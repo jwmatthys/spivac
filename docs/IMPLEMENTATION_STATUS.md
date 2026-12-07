@@ -1,6 +1,6 @@
 # Core implementation status
 
-## Status: Foundation complete; Phase 2 Milestones 1–4 implemented
+## Status: Foundation, Phase 2 Milestones 1–4, and Phase 3 Milestone 5 complete
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
@@ -9,7 +9,9 @@ Clippy and Tauri DMG validation. Phase 2 Milestone 1 adds WAV loading and raw
 FFT analysis-frame generation; Milestone 2 adds deterministic frame-local
 spectral peak detection; Milestone 3 adds deterministic Hungarian partial
 tracking; Milestone 4 converts those results to the existing persisted
-analysis model. Accepted foundation limitations remain listed below.
+analysis model. Phase 3 Milestone 5 adds track-based captured selections and
+observation-level track freezes using that persisted data. Accepted foundation
+limitations remain listed below.
 
 ## Implemented
 
@@ -17,7 +19,7 @@ analysis model. Accepted foundation limitations remain listed below.
 | --- | --- |
 | `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command and playback records. |
 | `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
-| `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; explicit full-analysis integrity verification. |
+| `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; track and track-set selections; observation-backed track freezes; explicit full-analysis integrity verification. |
 | `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
@@ -304,6 +306,27 @@ analysis; and the zero-frequency schema boundary. The full
 passed **166 tests**, with 3 ignored. Strict all-target no-default-features
 Clippy passed with `-D warnings`.
 
+## Phase 3 — Milestone 5: Track selection and extraction
+
+**Status: implemented and verified on Linux.** `AnalysisStore::select_track`
+and `select_tracks` create captured track selections that existing graph
+`Filter` operations consume to return the selected observation subset.
+Multi-track inputs are deduplicated and ordered deterministically; empty
+selections are valid, while unknown track IDs return an explicit error.
+
+`AnalysisStore::freeze_track` snapshots a track as captured observation
+references scoped to the source analysis. Unlike a track selector, the frozen
+selection does not include observations later added to that track and remains
+available after save/load. These operations preserve track provenance without
+assigning musical meaning or adding new DSP or tracking behavior.
+
+Integration tests cover track lookup, missing IDs, empty and overlapping
+multi-track selections, graph filtering, frozen membership after additional
+observations appear, and session save/load. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **169 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
 ## Remaining work and risks
 
 1. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
@@ -340,9 +363,9 @@ Clippy passed with `-D warnings`.
 
 ## Recommended next milestone
 
-**Foundation and Phase 2 Milestones 1–4 are complete.** This does
-not claim exhaustive session-format conformance; unread-chunk integrity,
-aggregate memory use and post-check file replacement remain explicit
+**Foundation, Phase 2 Milestones 1–4 and Phase 3 Milestone 5 are complete.**
+This does not claim exhaustive session-format conformance; unread-chunk
+integrity, aggregate memory use and post-check file replacement remain explicit
 limitations. Current snapshots deliberately do not detect on-disk changes
 until reload.
 
@@ -354,5 +377,6 @@ The completed analysis pipeline is:
 4. Peak detection — complete
 5. Hungarian tracking — complete
 6. Conversion to persisted analysis objects — complete
+7. Track selection and extraction — complete
 
 Tracks represent inferred continuity, not musical objects.

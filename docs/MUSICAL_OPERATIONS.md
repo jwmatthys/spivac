@@ -20,6 +20,20 @@ guaranteed voices. Musical objects and selections can use that evidence
 without depending on the analysis backend. See
 [the tracking contract](PHASE2_ARCHITECTURE_REVISION.md#tracking-contract).
 
+### Track Selection and Extraction
+
+`AnalysisStore::select_track` and `select_tracks` create captured track
+selections scoped to one analysis. Track sets are deduplicated; an empty set
+selects no observations, and unknown track IDs are errors. Existing graph
+`Filter` operations with `KeepSelected` apply these selections to produce the
+observation subset.
+
+`AnalysisStore::freeze_track` captures the selected track's exact observation
+IDs, scoped to its source analysis. The resulting captured observation
+selection can be saved and used by later graph operations; new observations or
+analyses do not expand that frozen set. These are references to analysis
+evidence, not inferred notes, voices, instruments, or other musical objects.
+
 ---
 
 ## Foundational Operations
