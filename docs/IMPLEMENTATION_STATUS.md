@@ -1,6 +1,6 @@
 # Core implementation status
 
-## Status: Foundation, Phase 2 Milestones 1–4, and Phase 3 Milestone 5 complete
+## Status: Foundation, Phase 2 Milestones 1–4, and Phase 3 Milestones 5–6 complete
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
@@ -10,7 +10,9 @@ FFT analysis-frame generation; Milestone 2 adds deterministic frame-local
 spectral peak detection; Milestone 3 adds deterministic Hungarian partial
 tracking; Milestone 4 converts those results to the existing persisted
 analysis model. Phase 3 Milestone 5 adds track-based captured selections and
-observation-level track freezes using that persisted data. Accepted foundation
+observation-level track freezes using that persisted data. Phase 3 Milestone 6
+adds live frequency-range and amplitude-threshold observation filters through
+the existing graph selection and evaluation model. Accepted foundation
 limitations remain listed below.
 
 ## Implemented
@@ -23,7 +25,7 @@ limitations remain listed below.
 | `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
-| `evaluation` | Source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation; scoped temporal frames; captured and live selections; shareable disposable result cache. |
+| `evaluation` | Source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
 | `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
 Analysis tracks are inferred continuity, not voices or instruments. Peak
@@ -327,6 +329,24 @@ observations appear, and session save/load. The full
 passed **169 tests**, with 3 ignored. Strict all-target no-default-features
 Clippy passed with `-D warnings`.
 
+## Phase 3 — Milestone 6: Partial filtering
+
+**Status: implemented and verified on Linux.** `FrequencyRange` live
+observation selections retain frequencies inclusively between the configured
+minimum and maximum. The new `AmplitudeThreshold` rule retains observations
+with amplitude greater than or equal to its validated, non-negative minimum.
+Both rules use existing captured/live `Selection` records and `Filter` with
+`KeepSelected`; they can be anchored after track or frozen-observation
+selection nodes. No tracking, analysis, or musical interpretation is added.
+
+Integration tests cover empty input, no and all matches, inclusive frequency
+and amplitude boundaries, track selection followed by filtering, frozen
+selection followed by filtering, invalid amplitude thresholds, and
+save/load/evaluation of the persisted graph and rules. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **172 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
 ## Remaining work and risks
 
 1. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
@@ -363,7 +383,7 @@ Clippy passed with `-D warnings`.
 
 ## Recommended next milestone
 
-**Foundation, Phase 2 Milestones 1–4 and Phase 3 Milestone 5 are complete.**
+**Foundation, Phase 2 Milestones 1–4 and Phase 3 Milestones 5–6 are complete.**
 This does not claim exhaustive session-format conformance; unread-chunk
 integrity, aggregate memory use and post-check file replacement remain explicit
 limitations. Current snapshots deliberately do not detect on-disk changes
@@ -378,5 +398,6 @@ The completed analysis pipeline is:
 5. Hungarian tracking — complete
 6. Conversion to persisted analysis objects — complete
 7. Track selection and extraction — complete
+8. Partial filtering — complete
 
 Tracks represent inferred continuity, not musical objects.

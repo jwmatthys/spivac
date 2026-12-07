@@ -783,6 +783,9 @@ fn selected_indices(
                         SelectionRule::FrequencyRange { min_hz, max_hz, .. } => {
                             frequency >= *min_hz && frequency <= *max_hz
                         }
+                        SelectionRule::AmplitudeThreshold { min_amplitude, .. } => {
+                            observation.observation.amplitude >= *min_amplitude
+                        }
                         SelectionRule::TimeRange {
                             start_seconds,
                             end_seconds,

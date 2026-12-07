@@ -234,6 +234,12 @@ pub enum SelectionRule {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         extensions: Extensions,
     },
+    AmplitudeThreshold {
+        version: u64,
+        min_amplitude: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
     TimeRange {
         version: u64,
         start_seconds: f64,

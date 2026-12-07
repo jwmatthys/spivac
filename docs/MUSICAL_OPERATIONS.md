@@ -34,6 +34,14 @@ selection can be saved and used by later graph operations; new observations or
 analyses do not expand that frozen set. These are references to analysis
 evidence, not inferred notes, voices, instruments, or other musical objects.
 
+### Observation Filtering
+
+Live `FrequencyRange` and `AmplitudeThreshold` observation selections are
+evaluated by the existing graph `Filter` operation. Frequency bounds are
+inclusive, and amplitude filtering retains observations whose amplitude is at
+least the configured minimum. A filter can follow a captured track or frozen
+observation selection by anchoring its selection to the preceding graph node.
+
 ---
 
 ## Foundational Operations

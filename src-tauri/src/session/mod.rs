@@ -457,6 +457,11 @@ fn valid_rule(rule: &SelectionRule) -> bool {
             max_hz,
             ..
         } => *version == 1 && nonnegative(*min_hz) && max_hz.is_finite() && max_hz >= min_hz,
+        SelectionRule::AmplitudeThreshold {
+            version,
+            min_amplitude,
+            ..
+        } => *version == 1 && nonnegative(*min_amplitude),
         SelectionRule::TimeRange {
             version,
             start_seconds,
