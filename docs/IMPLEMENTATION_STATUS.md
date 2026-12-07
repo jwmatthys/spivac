@@ -1,13 +1,13 @@
 # Core implementation status
 
-## Status: Foundation complete; Phase 2 Milestone 1 implemented
+## Status: Foundation complete; Phase 2 Milestones 1–2 implemented
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
 foundation platform gate passed native Apple Silicon core, source-link, strict
 Clippy and Tauri DMG validation. Phase 2 Milestone 1 adds WAV loading and raw
-FFT analysis-frame generation; accepted foundation limitations remain listed
-below.
+FFT analysis-frame generation; Milestone 2 adds deterministic frame-local
+spectral peak detection. Accepted foundation limitations remain listed below.
 
 ## Implemented
 
@@ -16,15 +16,16 @@ below.
 | `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command and playback records. |
 | `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; explicit full-analysis integrity verification. |
-| `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing and deterministic raw-spectrum frame generation. |
+| `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation and configurable frame-local peak detection. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
 | `evaluation` | Source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation; scoped temporal frames; captured and live selections; shareable disposable result cache. |
 | `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
 Analysis tracks are inferred continuity, not voices or instruments. Peak
-detection, partial tracking, musical operations, playback, spectrogram
-rendering and UI integration remain unimplemented.
+detection reports independent frame-local observations only; partial tracking,
+musical operations, playback, spectrogram rendering and UI integration remain
+unimplemented.
 
 ## Evaluation and caching
 
@@ -155,8 +156,9 @@ when `M < N`, otherwise `1 + floor((M - N) / H)`. Frame `i` starts at sample
 offset `i * H`; timestamp is `sample_offset / sample_rate`. Each frame stores
 the unnormalized complex bins from DC through Nyquist (`N/2 + 1` bins), along
 with its index, offset, timestamp, FFT/hop sizes and sample rate. The reusable
-engine retains its rustfft planner and work buffer. No peak extraction or
-tracking is performed.
+engine retains its rustfft planner and work buffer. Frame generation does not
+perform peak extraction or tracking; see Milestone 2 for the independent
+peak-detection step.
 
 `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
 passed: **146 passed, 3 ignored, 0 failed**. This includes 10 WAV/frame
@@ -185,6 +187,51 @@ then run the reported executable under `/usr/bin/time -l` with `10`, `60` or
 it also reported three warnings in existing legacy `analysis`, `io` and
 `transform` modules. The strict no-default-features Clippy command above
 reported no warnings.
+
+## Phase 2 — Milestone 2: Deterministic peak detection
+
+**Status: implemented and verified on Linux.** `detect_peaks` accepts one
+`AnalysisFrame` and `PeakDetectionParameters`; it has no state shared between
+frames. It returns `DetectedPeak` values in ascending bin order, with bin
+index, bin-center frequency, raw FFT magnitude and complex-bin phase. Detection
+uses strict local maxima in magnitude, requiring magnitude to be strictly
+greater than `min_magnitude`. DC and the final spectrum bin are tested against
+their single available neighbor. Frequency bounds are inclusive. No
+interpolation, masking, tracking, trajectory construction or musical inference
+is applied. Threshold selection must account for the unnormalized FFT scale
+and any sidelobes from the analysis window.
+
+Defaults are `min_magnitude = 1.0`, `min_frequency_hz = 20.0` and
+`max_frequency_hz = 20,000.0`. Invalid thresholds, frequency ranges, sample
+rates, FFT sizes, bin counts and non-finite spectrum values return explicit
+errors.
+
+Integration tests cover a single sine, two tones, closely spaced tones,
+silence, deterministic low-level noise, DC, Nyquist, deterministic repeated
+output, threshold and frequency bounds, malformed frame input, and the full
+WAV → frames → peaks pipeline.
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
+--test analysis_engine` passed **17 tests**.
+The full no-default-features suite passed **153 tests**, with 3 ignored;
+strict all-target Clippy and formatting checks for the changed Rust files
+passed.
+
+The `analysis_frames` release benchmark now measures frame generation and
+per-frame peak detection separately. These single-run Linux measurements use
+deterministic mono 16-bit, 48 kHz, 440 Hz WAV files, default frame parameters
+and a detection threshold of 150 raw FFT magnitude units. Each frame produced
+one peak (minimum, mean and maximum counts shown); these are local observations,
+not performance guarantees.
+
+| WAV duration | Frames | Frame generation (ms) | Peak detection (ms) | Total peaks | Peaks/frame min / mean / max |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 s | 934 | 8.074 | 5.883 | 934 | 1 / 1.000 / 1 |
+| 60 s | 5,622 | 48.017 | 36.358 | 5,622 | 1 / 1.000 / 1 |
+| 5 min | 28,122 | 248.013 | 225.209 | 28,122 | 1 / 1.000 / 1 |
+
+Reproduce a duration with
+`cargo bench --manifest-path src-tauri/Cargo.toml --no-default-features
+--bench analysis_frames -- 10`, replacing `10` with `60` or `300`.
 
 ## Remaining work and risks
 
@@ -222,7 +269,7 @@ reported no warnings.
 
 ## Recommended next milestone
 
-**Foundation remains complete; Phase 2 Milestone 1 is complete.** This does
+**Foundation and Phase 2 Milestones 1–2 are complete.** This does
 not claim exhaustive session-format conformance; unread-chunk integrity,
 aggregate memory use and post-check file replacement remain explicit
 limitations. Current snapshots deliberately do not detect on-disk changes
@@ -233,7 +280,7 @@ Continue analysis-engine work in the documented order:
 1. WAV loading — complete
 2. `rustfft` integration — complete
 3. Analysis-frame generation — complete
-4. Peak detection
-5. Hungarian tracking
+4. Peak detection — complete
+5. Hungarian tracking — next milestone
 
 Tracks represent inferred continuity, not musical objects.

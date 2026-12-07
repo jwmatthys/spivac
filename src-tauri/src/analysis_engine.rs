@@ -170,6 +170,131 @@ pub struct AnalysisFrame {
     pub sample_rate_hz: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeakDetectionParameters {
+    pub min_magnitude: f32,
+    pub min_frequency_hz: f32,
+    pub max_frequency_hz: f32,
+}
+
+impl Default for PeakDetectionParameters {
+    fn default() -> Self {
+        Self {
+            min_magnitude: 1.0,
+            min_frequency_hz: 20.0,
+            max_frequency_hz: 20_000.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetectedPeak {
+    pub bin_index: usize,
+    pub frequency_hz: f32,
+    pub magnitude: f32,
+    pub phase_radians: f32,
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum PeakDetectionError {
+    #[error("peak detection minimum magnitude must be finite and non-negative")]
+    InvalidMinimumMagnitude,
+    #[error("peak detection frequency bounds must be finite and non-negative")]
+    InvalidFrequencyBounds,
+    #[error("peak detection minimum frequency exceeds maximum frequency")]
+    ReversedFrequencyBounds,
+    #[error("analysis frame sample rate must be greater than zero")]
+    InvalidSampleRate,
+    #[error("analysis frame FFT size must be at least 2")]
+    InvalidFftSize,
+    #[error("analysis frame has {actual} bins; expected {expected}")]
+    InvalidBinCount { actual: usize, expected: usize },
+    #[error("analysis frame contains a non-finite complex bin at index {0}")]
+    NonFiniteBin(usize),
+    #[error("analysis frame magnitude is not finite at bin index {0}")]
+    NonFiniteMagnitude(usize),
+}
+
+/// Detect strict magnitude-spectrum local maxima independently within one frame.
+///
+/// The returned magnitude is the raw, unnormalized FFT-bin magnitude. Frequency
+/// bounds are inclusive; bins at DC and Nyquist are considered using their one
+/// available neighbor.
+pub fn detect_peaks(
+    frame: &AnalysisFrame,
+    parameters: PeakDetectionParameters,
+) -> Result<Vec<DetectedPeak>, PeakDetectionError> {
+    if !parameters.min_magnitude.is_finite() || parameters.min_magnitude < 0.0 {
+        return Err(PeakDetectionError::InvalidMinimumMagnitude);
+    }
+    if !parameters.min_frequency_hz.is_finite()
+        || parameters.min_frequency_hz < 0.0
+        || !parameters.max_frequency_hz.is_finite()
+        || parameters.max_frequency_hz < 0.0
+    {
+        return Err(PeakDetectionError::InvalidFrequencyBounds);
+    }
+    if parameters.min_frequency_hz > parameters.max_frequency_hz {
+        return Err(PeakDetectionError::ReversedFrequencyBounds);
+    }
+    if frame.sample_rate_hz == 0 {
+        return Err(PeakDetectionError::InvalidSampleRate);
+    }
+    if frame.fft_size < 2 {
+        return Err(PeakDetectionError::InvalidFftSize);
+    }
+
+    let expected_bin_count = frame.fft_size / 2 + 1;
+    if frame.bins.len() != expected_bin_count {
+        return Err(PeakDetectionError::InvalidBinCount {
+            actual: frame.bins.len(),
+            expected: expected_bin_count,
+        });
+    }
+
+    let magnitudes: Vec<f32> = frame
+        .bins
+        .iter()
+        .enumerate()
+        .map(|(index, bin)| {
+            if !bin.re.is_finite() || !bin.im.is_finite() {
+                return Err(PeakDetectionError::NonFiniteBin(index));
+            }
+            let magnitude = bin.norm();
+            if !magnitude.is_finite() {
+                return Err(PeakDetectionError::NonFiniteMagnitude(index));
+            }
+            Ok(magnitude)
+        })
+        .collect::<Result<_, _>>()?;
+
+    let frequency_per_bin = frame.sample_rate_hz as f32 / frame.fft_size as f32;
+    let mut peaks = Vec::new();
+    for (bin_index, &magnitude) in magnitudes.iter().enumerate() {
+        let frequency_hz = bin_index as f32 * frequency_per_bin;
+        if frequency_hz < parameters.min_frequency_hz
+            || frequency_hz > parameters.max_frequency_hz
+            || magnitude <= parameters.min_magnitude
+        {
+            continue;
+        }
+
+        let exceeds_left = bin_index == 0 || magnitude > magnitudes[bin_index - 1];
+        let exceeds_right =
+            bin_index + 1 == magnitudes.len() || magnitude > magnitudes[bin_index + 1];
+        if exceeds_left && exceeds_right {
+            peaks.push(DetectedPeak {
+                bin_index,
+                frequency_hz,
+                magnitude,
+                phase_radians: frame.bins[bin_index].arg(),
+            });
+        }
+    }
+
+    Ok(peaks)
+}
+
 /// Reuse this engine across analyses to reuse rustfft's cached plans and scratch allocation.
 pub struct AnalysisEngine {
     planner: FftPlanner<f32>,

@@ -1,6 +1,7 @@
 use hound::{SampleFormat, WavSpec, WavWriter};
 use spivac::analysis_engine::{
-    load_wav, AnalysisEngine, AnalysisEngineError, AnalysisParameters, AudioBuffer, WindowFunction,
+    detect_peaks, load_wav, AnalysisEngine, AnalysisEngineError, AnalysisFrame, AnalysisParameters,
+    AudioBuffer, PeakDetectionError, PeakDetectionParameters, WindowFunction,
 };
 use std::path::{Path, PathBuf};
 
@@ -246,4 +247,234 @@ fn rejects_invalid_frame_parameters() {
         engine.generate_frames(&invalid_sample_rate, AnalysisParameters::default()),
         Err(AnalysisEngineError::InvalidSampleRate)
     ));
+}
+
+fn analyze_first_frame(samples: Vec<f32>, sample_rate_hz: u32) -> AnalysisFrame {
+    let fft_size = samples.len();
+    let audio = AudioBuffer {
+        samples,
+        sample_rate_hz,
+        source_channels: 1,
+    };
+    AnalysisEngine::default()
+        .generate_frames(
+            &audio,
+            AnalysisParameters {
+                fft_size,
+                hop_size: fft_size,
+                window_function: WindowFunction::Hann,
+            },
+        )
+        .expect("generate one frame")
+        .remove(0)
+}
+
+fn sine_samples(sample_rate_hz: u32, fft_size: usize, frequencies_hz: &[f32]) -> Vec<f32> {
+    (0..fft_size)
+        .map(|index| {
+            frequencies_hz
+                .iter()
+                .map(|frequency| {
+                    (std::f32::consts::TAU * frequency * index as f32 / sample_rate_hz as f32).sin()
+                        * 0.5
+                })
+                .sum()
+        })
+        .collect()
+}
+
+fn all_frequencies(min_frequency_hz: f32, max_frequency_hz: f32) -> PeakDetectionParameters {
+    PeakDetectionParameters {
+        min_magnitude: 100.0,
+        min_frequency_hz,
+        max_frequency_hz,
+    }
+}
+
+#[test]
+fn detects_single_sine_with_bin_frequency_magnitude_and_phase() {
+    let frame = analyze_first_frame(sine_samples(8_192, 1_024, &[440.0]), 8_192);
+    let peaks = detect_peaks(&frame, all_frequencies(0.0, 4_096.0)).expect("detect peaks");
+
+    assert_eq!(peaks.len(), 1);
+    assert_eq!(peaks[0].bin_index, 55);
+    assert_eq!(peaks[0].frequency_hz, 440.0);
+    assert!((peaks[0].magnitude - 128.0).abs() < 0.01);
+    assert!((peaks[0].phase_radians + std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+
+    assert!(detect_peaks(
+        &frame,
+        PeakDetectionParameters {
+            min_magnitude: 128.0,
+            ..all_frequencies(0.0, 4_096.0)
+        }
+    )
+    .expect("thresholded detection")
+    .is_empty());
+    assert!(detect_peaks(
+        &frame,
+        PeakDetectionParameters {
+            min_magnitude: 0.0,
+            min_frequency_hz: 441.0,
+            max_frequency_hz: 447.0,
+        }
+    )
+    .expect("frequency-limited detection")
+    .is_empty());
+    assert_eq!(
+        detect_peaks(
+            &frame,
+            PeakDetectionParameters {
+                min_magnitude: 100.0,
+                min_frequency_hz: 440.0,
+                max_frequency_hz: 440.0,
+            }
+        )
+        .expect("inclusive frequency bounds")
+        .iter()
+        .map(|peak| peak.bin_index)
+        .collect::<Vec<_>>(),
+        [55]
+    );
+}
+
+#[test]
+fn detects_two_simultaneous_sines_independently() {
+    let frame = analyze_first_frame(sine_samples(8_192, 1_024, &[440.0, 880.0]), 8_192);
+    let peaks = detect_peaks(&frame, all_frequencies(0.0, 4_096.0)).expect("detect peaks");
+
+    assert_eq!(
+        peaks.iter().map(|peak| peak.bin_index).collect::<Vec<_>>(),
+        [55, 110]
+    );
+}
+
+#[test]
+fn resolves_closely_spaced_spectral_peaks() {
+    let sample_rate_hz = 48_000;
+    let fft_size = 4_096;
+    let bin_hz = sample_rate_hz as f32 / fft_size as f32;
+    let frame = analyze_first_frame(
+        sine_samples(sample_rate_hz, fft_size, &[100.0 * bin_hz, 104.0 * bin_hz]),
+        sample_rate_hz,
+    );
+    let peaks = detect_peaks(
+        &frame,
+        PeakDetectionParameters {
+            min_magnitude: 300.0,
+            ..all_frequencies(0.0, 24_000.0)
+        },
+    )
+    .expect("detect peaks");
+
+    assert_eq!(
+        peaks.iter().map(|peak| peak.bin_index).collect::<Vec<_>>(),
+        [100, 104]
+    );
+}
+
+#[test]
+fn silence_and_low_level_noise_do_not_exceed_the_threshold() {
+    let silence = analyze_first_frame(vec![0.0; 1_024], 8_192);
+    assert!(detect_peaks(&silence, all_frequencies(0.0, 4_096.0))
+        .expect("detect silence")
+        .is_empty());
+
+    let mut state = 0x1234_5678_u32;
+    let noise = (0..1_024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as i32 as f32 / i32::MAX as f32) * 0.00001
+        })
+        .collect();
+    let noise_frame = analyze_first_frame(noise, 8_192);
+    assert!(detect_peaks(
+        &noise_frame,
+        PeakDetectionParameters {
+            min_magnitude: 0.1,
+            ..all_frequencies(0.0, 4_096.0)
+        }
+    )
+    .expect("detect low-level noise")
+    .is_empty());
+}
+
+#[test]
+fn detects_nyquist_and_dc_boundary_peaks_when_in_range() {
+    let nyquist: Vec<f32> = (0..1_024)
+        .map(|index| if index % 2 == 0 { 0.5 } else { -0.5 })
+        .collect();
+    let nyquist_frame = analyze_first_frame(nyquist, 8_192);
+    let nyquist_peaks = detect_peaks(&nyquist_frame, all_frequencies(4_096.0, 4_096.0))
+        .expect("detect Nyquist peak");
+    assert_eq!(nyquist_peaks.len(), 1);
+    assert_eq!(nyquist_peaks[0].bin_index, 512);
+
+    let dc_frame = analyze_first_frame(vec![0.5; 1_024], 8_192);
+    let dc_peaks = detect_peaks(&dc_frame, all_frequencies(0.0, 0.0)).expect("detect DC peak");
+    assert_eq!(dc_peaks.len(), 1);
+    assert_eq!(dc_peaks[0].bin_index, 0);
+}
+
+#[test]
+fn peak_detection_is_deterministic_and_rejects_invalid_frames() {
+    let frame = analyze_first_frame(sine_samples(8_192, 1_024, &[440.0]), 8_192);
+    let parameters = all_frequencies(0.0, 4_096.0);
+    assert_eq!(
+        detect_peaks(&frame, parameters).expect("first detection"),
+        detect_peaks(&frame, parameters).expect("second detection")
+    );
+
+    assert_eq!(
+        detect_peaks(
+            &frame,
+            PeakDetectionParameters {
+                min_magnitude: f32::NAN,
+                ..parameters
+            }
+        ),
+        Err(PeakDetectionError::InvalidMinimumMagnitude)
+    );
+    let malformed = AnalysisFrame {
+        bins: Vec::new(),
+        ..frame
+    };
+    assert_eq!(
+        detect_peaks(&malformed, parameters),
+        Err(PeakDetectionError::InvalidBinCount {
+            actual: 0,
+            expected: 513
+        })
+    );
+}
+
+#[test]
+fn analyzes_wav_through_frame_generation_and_peak_detection() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let sample_rate_hz = 8_192;
+    let path = wav_path(&directory, "440-hz.wav");
+    let samples = sine_samples(sample_rate_hz, 2_048, &[440.0]);
+    write_float_wav(&path, sample_rate_hz, &samples);
+
+    let audio = load_wav(path).expect("load WAV");
+    let frames = AnalysisEngine::default()
+        .generate_frames(
+            &audio,
+            AnalysisParameters {
+                fft_size: 1_024,
+                hop_size: 1_024,
+                window_function: WindowFunction::Hann,
+            },
+        )
+        .expect("generate frames");
+    assert_eq!(frames.len(), 2);
+    for frame in &frames {
+        let peaks = detect_peaks(frame, all_frequencies(0.0, 4_096.0)).expect("detect peaks");
+        assert_eq!(
+            peaks.iter().map(|peak| peak.bin_index).collect::<Vec<_>>(),
+            [55]
+        );
+    }
 }
