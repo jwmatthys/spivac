@@ -1,6 +1,6 @@
 # Core implementation status
 
-## Status: Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestones 9–10 complete
+## Status: Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestones 9–11 complete
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
@@ -19,20 +19,22 @@ adds tolerance-limited quantization to six built-in scales using logarithmic
 pitch distance. Phase 4 Milestone 9 adds explicit-fundamental harmonic
 stretching and compression through the existing graph evaluator. Phase 4
 Milestone 10 adds graph-based spectral-region extraction and materialization
-as reusable persisted analyses. Accepted foundation limitations remain listed
-below.
+as reusable persisted analyses. Phase 4 Milestone 11 adds deterministic
+Hungarian track correspondence between distinct analyses, persisted as
+session-level correspondence sets. Accepted foundation limitations remain
+listed below.
 
 ## Implemented
 
 | Module | Current implementation |
 | --- | --- |
-| `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command, playback, built-in scale quantization, harmonic stretch and region extraction records. |
-| `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
+| `domain` | Typed IDs and serializable session, analysis, track correspondence, selection, graph, revision, command, playback, built-in scale quantization, harmonic stretch and region extraction records. |
+| `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, persisted correspondence sets, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; track and track-set selections; observation-backed track freezes; explicit full-analysis integrity verification. |
 | `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
-| `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
+| `graph` | DAG, topological order, node and selection-reference validation, cycle detection, parameter validation and two-analysis correspondence nodes. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
-| `evaluation` | Source, freeze, gain, filter, scale quantize, harmonic stretch, region extraction/materialization, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
+| `evaluation` | Source, freeze, gain, filter, scale quantize, harmonic stretch, region extraction/materialization, track correspondence, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
 | `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
 Analysis tracks are inferred continuity, not voices or instruments. Peak
@@ -429,6 +431,30 @@ bounds; and preserved frame timing. The full
 passed **188 tests**, with 3 ignored. Strict all-target no-default-features
 Clippy passed with `-D warnings`.
 
+## Phase 4 — Milestone 11: Track correspondence
+
+**Status: implemented.** `CreateCorrespondence` evaluates two distinct
+analysis-source graph inputs and emits a `CorrespondenceSet`. Per-track mean
+frequency, frequency range, and duration determine admissible candidate costs;
+mean-frequency and duration-ratio gates reject candidates before assignment.
+The existing Hungarian solver assigns one-to-one matches while allowing either
+side to remain unmatched. Confidence scores are descriptive normalized-cost
+metadata only; they do not represent probability, identity, or musical meaning.
+No analysis values are modified.
+
+Correspondence sets persist in the session manifest with their input analysis
+IDs, matched track IDs, confidence scores, and gate parameters. Session
+validation checks analysis/track references, unique assignments, gate values,
+and set-to-graph-operation consistency. Integration tests cover identical
+analyses, deterministic one-to-one matches, unmatched tracks, frequency and
+duration gate rejection, invalid references, graph evaluation, save/load, and
+`verify_all()`. A focused assignment test confirms Hungarian matching beats
+greedy pairing for a counterexample.
+
+The full `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+suite passed **195 tests**, with 3 ignored. Strict all-target no-default-
+features Clippy passed with `-D warnings`.
+
 ## Future Features
 
 These are roadmap items only; none is implemented:
@@ -475,7 +501,7 @@ These are roadmap items only; none is implemented:
 
 ## Recommended next milestone
 
-**Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestones 9–10 are complete.**
+**Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestones 9–11 are complete.**
 This does not claim exhaustive session-format conformance; unread-chunk
 integrity, aggregate memory use and post-check file replacement remain explicit
 limitations. Current snapshots deliberately do not detect on-disk changes
@@ -495,5 +521,6 @@ The completed analysis pipeline is:
 10. Scale quantization — complete
 11. Harmonic stretching and compression — complete
 12. Spectral region extraction — complete
+13. Track correspondence — complete
 
 Tracks represent inferred continuity, not musical objects.

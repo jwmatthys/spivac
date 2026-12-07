@@ -92,6 +92,7 @@ impl TransformationGraph {
         selections: &[Selection],
     ) -> Result<(), GraphError> {
         let analysis_ids: BTreeSet<_> = analyses.iter().map(|a| &a.id).collect();
+        let mut correspondence_set_ids = BTreeSet::new();
         for id in self.topological_order()? {
             let node = &self.nodes[&id];
             let invalid = |reason: &str| GraphError::InvalidNode {
@@ -101,10 +102,20 @@ impl TransformationGraph {
             if node.kind_version != 1 {
                 return Err(invalid("unsupported node version"));
             }
-            let input_kind = match node.inputs.as_slice() {
-                [] => None,
-                [input] => Some(self.nodes[input].output_kind),
-                _ => return Err(invalid("expected at most one input")),
+            if node.inputs.len() > 1
+                && !matches!(node.operation, Transformation::CreateCorrespondence { .. })
+            {
+                return Err(invalid("expected at most one input"));
+            }
+            let input_kinds: Vec<_> = node
+                .inputs
+                .iter()
+                .map(|input| self.nodes[input].output_kind)
+                .collect();
+            let input_kind = if input_kinds.len() == 1 {
+                input_kinds.first().copied()
+            } else {
+                None
             };
             let selection = match &node.operation {
                 Transformation::Source { analysis_id, .. } => {
@@ -141,7 +152,49 @@ impl TransformationGraph {
                     }
                     None
                 }
+                Transformation::CreateCorrespondence {
+                    correspondence_set_id,
+                    max_mean_frequency_difference_hz,
+                    max_duration_ratio,
+                    ..
+                } => {
+                    let source_analysis_id =
+                        node.inputs
+                            .first()
+                            .and_then(|input| match &self.nodes[input].operation {
+                                Transformation::Source { analysis_id, .. } => Some(analysis_id),
+                                _ => None,
+                            });
+                    let target_analysis_id =
+                        node.inputs
+                            .get(1)
+                            .and_then(|input| match &self.nodes[input].operation {
+                                Transformation::Source { analysis_id, .. } => Some(analysis_id),
+                                _ => None,
+                            });
+                    if !node.enabled
+                        || node.output_kind != MaterialKind::Correspondence
+                        || input_kinds != [MaterialKind::Temporal, MaterialKind::Temporal]
+                        || source_analysis_id.is_none()
+                        || target_analysis_id.is_none()
+                        || source_analysis_id == target_analysis_id
+                        || !nonnegative(*max_mean_frequency_difference_hz)
+                        || !max_duration_ratio.is_finite()
+                        || *max_duration_ratio < 1.0
+                        || !correspondence_set_ids.insert(correspondence_set_id)
+                    {
+                        return Err(invalid("invalid track correspondence inputs or parameters"));
+                    }
+                    None
+                }
                 operation => {
+                    if node.output_kind == MaterialKind::Correspondence
+                        || input_kind == Some(MaterialKind::Correspondence)
+                    {
+                        return Err(invalid(
+                            "correspondence outputs require a correspondence operation",
+                        ));
+                    }
                     if input_kind != Some(node.output_kind) {
                         return Err(invalid("transform input and output kinds must match"));
                     }
@@ -271,8 +324,10 @@ impl TransformationGraph {
                             }
                             Some(selection_id)
                         }
-                        Transformation::Source { .. } | Transformation::Freeze { .. } => {
-                            return Err(invalid("unexpected structural operation"));
+                        Transformation::Source { .. }
+                        | Transformation::Freeze { .. }
+                        | Transformation::CreateCorrespondence { .. } => {
+                            return Err(invalid("unexpected structural operation"))
                         }
                     }
                 }

@@ -75,7 +75,7 @@ impl Validate for Session {
         if self.format != "spivac-session" || self.version.major != 1 || self.version.minor != 0 {
             return Err(invalid("unsupported session format or version"));
         }
-        let all_ids = std::iter::once(self.session.id.as_str())
+        let object_ids: Vec<_> = std::iter::once(self.session.id.as_str())
             .chain(self.sources.iter().map(|x| x.id.as_str()))
             .chain(self.analyses.iter().map(|x| x.id.as_str()))
             .chain(self.nodes.iter().map(|x| x.id.as_str()))
@@ -83,8 +83,28 @@ impl Validate for Session {
             .chain(self.layer_revisions.iter().map(|x| x.id.as_str()))
             .chain(self.project_revisions.iter().map(|x| x.id.as_str()))
             .chain(self.workspace_revisions.iter().map(|x| x.id.as_str()))
-            .chain(self.commands.iter().map(|x| x.id.as_str()));
-        unique(all_ids, "global object ID")?;
+            .chain(self.commands.iter().map(|x| x.id.as_str()))
+            .collect();
+        unique(
+            object_ids
+                .iter()
+                .copied()
+                .chain(self.correspondence_sets.iter().map(|set| set.id.as_str())),
+            "global object ID",
+        )?;
+        for node in &self.nodes {
+            if let Transformation::CreateCorrespondence {
+                correspondence_set_id,
+                ..
+            } = &node.operation
+            {
+                if object_ids.contains(&correspondence_set_id.as_str()) {
+                    return Err(invalid(format!(
+                        "correspondence set ID {correspondence_set_id} collides with another object"
+                    )));
+                }
+            }
+        }
         if self.project_revisions.is_empty() || self.workspace_revisions.is_empty() {
             return Err(invalid(
                 "session must contain a project and workspace revision",
@@ -181,6 +201,7 @@ impl Validate for Session {
         }
         let graph = TransformationGraph::new(&self.nodes)?;
         graph.validate(&self.analyses, &self.selections)?;
+        self.validate_correspondence_sets(&graph)?;
         for selection in &self.selections {
             if graph.get(&selection.anchor_node_id).is_none() {
                 return Err(invalid(format!(
@@ -390,6 +411,125 @@ impl Validate for Session {
 }
 
 impl Session {
+    fn validate_correspondence_sets(
+        &self,
+        graph: &TransformationGraph,
+    ) -> Result<(), SessionError> {
+        for set in &self.correspondence_sets {
+            let correspondence = &set.correspondence;
+            if correspondence.source_analysis_id == correspondence.target_analysis_id
+                || !nonnegative(set.max_mean_frequency_difference_hz)
+                || !set.max_duration_ratio.is_finite()
+                || set.max_duration_ratio < 1.0
+            {
+                return Err(invalid(format!("invalid correspondence set {}", set.id)));
+            }
+            let source_analysis = self
+                .analyses
+                .iter()
+                .find(|analysis| analysis.id == correspondence.source_analysis_id)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "correspondence set {} references missing source analysis {}",
+                        set.id, correspondence.source_analysis_id
+                    ))
+                })?;
+            let target_analysis = self
+                .analyses
+                .iter()
+                .find(|analysis| analysis.id == correspondence.target_analysis_id)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "correspondence set {} references missing target analysis {}",
+                        set.id, correspondence.target_analysis_id
+                    ))
+                })?;
+            let operation_node = self.nodes.iter().find(|node| {
+                matches!(
+                    &node.operation,
+                    Transformation::CreateCorrespondence {
+                        correspondence_set_id,
+                        ..
+                    } if correspondence_set_id == &set.id
+                )
+            });
+            let operation_node = operation_node.ok_or_else(|| {
+                invalid(format!(
+                    "correspondence set {} has no creating graph node",
+                    set.id
+                ))
+            })?;
+            let Transformation::CreateCorrespondence {
+                max_mean_frequency_difference_hz,
+                max_duration_ratio,
+                ..
+            } = &operation_node.operation
+            else {
+                unreachable!("matched correspondence node operation")
+            };
+            let source_node = operation_node
+                .inputs
+                .first()
+                .and_then(|id| graph.get(id))
+                .ok_or_else(|| {
+                    invalid(format!("correspondence set {} has no source node", set.id))
+                })?;
+            let target_node = operation_node
+                .inputs
+                .get(1)
+                .and_then(|id| graph.get(id))
+                .ok_or_else(|| {
+                    invalid(format!("correspondence set {} has no target node", set.id))
+                })?;
+            let source_id = match &source_node.operation {
+                Transformation::Source { analysis_id, .. } => analysis_id,
+                _ => return Err(invalid(format!("invalid source node for set {}", set.id))),
+            };
+            let target_id = match &target_node.operation {
+                Transformation::Source { analysis_id, .. } => analysis_id,
+                _ => return Err(invalid(format!("invalid target node for set {}", set.id))),
+            };
+            if source_id != &correspondence.source_analysis_id
+                || target_id != &correspondence.target_analysis_id
+                || max_mean_frequency_difference_hz != &set.max_mean_frequency_difference_hz
+                || max_duration_ratio != &set.max_duration_ratio
+            {
+                return Err(invalid(format!(
+                    "correspondence set {} does not match its graph operation",
+                    set.id
+                )));
+            }
+
+            unique(
+                correspondence
+                    .matches
+                    .iter()
+                    .map(|matched| &matched.source_track_id),
+                "source correspondence track",
+            )?;
+            unique(
+                correspondence
+                    .matches
+                    .iter()
+                    .map(|matched| &matched.target_track_id),
+                "target correspondence track",
+            )?;
+            for matched in &correspondence.matches {
+                if !source_analysis.track_ids.contains(&matched.source_track_id)
+                    || !target_analysis.track_ids.contains(&matched.target_track_id)
+                    || !matched.confidence_score.is_finite()
+                    || !(0.0..=1.0).contains(&matched.confidence_score)
+                {
+                    return Err(invalid(format!(
+                        "invalid track match in correspondence set {}",
+                        set.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_history(&self) -> Result<(), SessionError> {
         if !self
             .workspace_revisions

@@ -9,6 +9,7 @@ pub use conversion::{
     convert_to_persistable_analysis, AnalysisConversionError, AnalysisConversionParameters,
     PersistableAnalysis,
 };
+pub(crate) use tracking::hungarian_assignment;
 pub use tracking::{
     track_peaks, Track, TrackObservation, TrackingError, TrackingParameters, TrackingResult,
 };

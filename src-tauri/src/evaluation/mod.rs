@@ -160,10 +160,18 @@ impl<'a> Evaluator<'a> {
     }
 
     pub fn evaluate(&mut self, target: &NodeId) -> Result<Arc<ComputedView>, EvaluationError> {
-        if self.graph.get(target).is_none() {
-            return Err(EvaluationError::Invalid(format!(
-                "missing target node {target}"
-            )));
+        let target_node = self
+            .graph
+            .get(target)
+            .ok_or_else(|| EvaluationError::Invalid(format!("missing target node {target}")))?;
+        if matches!(
+            &target_node.operation,
+            Transformation::CreateCorrespondence { .. }
+        ) {
+            return Err(EvaluationError::Invalid(
+                "correspondence nodes produce a CorrespondenceSet; use evaluate_correspondence"
+                    .into(),
+            ));
         }
         let request_key = self.cache_key(target, None)?;
         let mut needed = BTreeSet::new();
@@ -350,6 +358,111 @@ impl<'a> Evaluator<'a> {
             .get(target)
             .cloned()
             .ok_or_else(|| EvaluationError::Invalid(format!("target {target} was not evaluated")))
+    }
+
+    /// Evaluate an enabled CreateCorrespondence graph node into a persisted relation record.
+    pub fn evaluate_correspondence(
+        &mut self,
+        target: &NodeId,
+    ) -> Result<CorrespondenceSet, EvaluationError> {
+        let node = self
+            .graph
+            .get(target)
+            .ok_or_else(|| EvaluationError::Invalid(format!("missing target node {target}")))?
+            .clone();
+        let (correspondence_set_id, max_mean_frequency_difference_hz, max_duration_ratio) =
+            match &node.operation {
+                Transformation::CreateCorrespondence {
+                    correspondence_set_id,
+                    max_mean_frequency_difference_hz,
+                    max_duration_ratio,
+                    ..
+                } if node.enabled => (
+                    correspondence_set_id.clone(),
+                    *max_mean_frequency_difference_hz,
+                    *max_duration_ratio,
+                ),
+                Transformation::CreateCorrespondence { .. } => {
+                    return Err(EvaluationError::Invalid(
+                        "cannot evaluate a disabled correspondence node".into(),
+                    ));
+                }
+                _ => {
+                    return Err(EvaluationError::Invalid(
+                        "target node is not a correspondence operation".into(),
+                    ));
+                }
+            };
+        let source_node_id = node.inputs.first().cloned().ok_or_else(|| {
+            EvaluationError::Invalid("correspondence node has no source input".into())
+        })?;
+        let target_node_id = node.inputs.get(1).cloned().ok_or_else(|| {
+            EvaluationError::Invalid("correspondence node has no target input".into())
+        })?;
+        let source_analysis_id = match &self
+            .graph
+            .get(&source_node_id)
+            .ok_or_else(|| EvaluationError::Invalid("missing source graph input".into()))?
+            .operation
+        {
+            Transformation::Source { analysis_id, .. } => analysis_id.clone(),
+            _ => {
+                return Err(EvaluationError::Invalid(
+                    "correspondence source input must be an analysis source".into(),
+                ));
+            }
+        };
+        let target_analysis_id = match &self
+            .graph
+            .get(&target_node_id)
+            .ok_or_else(|| EvaluationError::Invalid("missing target graph input".into()))?
+            .operation
+        {
+            Transformation::Source { analysis_id, .. } => analysis_id.clone(),
+            _ => {
+                return Err(EvaluationError::Invalid(
+                    "correspondence target input must be an analysis source".into(),
+                ));
+            }
+        };
+        if source_analysis_id == target_analysis_id {
+            return Err(EvaluationError::Invalid(
+                "cannot create track correspondence within one analysis".into(),
+            ));
+        }
+
+        let source_view = self.evaluate(&source_node_id)?;
+        let target_view = self.evaluate(&target_node_id)?;
+        let source_tracks = track_statistics(&source_view, &source_analysis_id)?;
+        let target_tracks = track_statistics(&target_view, &target_analysis_id)?;
+        let assignments = assign_correspondence_tracks(
+            &source_tracks,
+            &target_tracks,
+            max_mean_frequency_difference_hz,
+            max_duration_ratio,
+        )?;
+        let matches = assignments
+            .into_iter()
+            .map(|(source_track_id, target_track_id, cost)| TrackMatch {
+                source_track_id,
+                target_track_id,
+                confidence_score: (1.0 - cost / 3.0).clamp(0.0, 1.0),
+                extensions: BTreeMap::new(),
+            })
+            .collect();
+
+        Ok(CorrespondenceSet {
+            id: correspondence_set_id,
+            correspondence: TrackCorrespondence {
+                source_analysis_id,
+                target_analysis_id,
+                matches,
+                extensions: BTreeMap::new(),
+            },
+            max_mean_frequency_difference_hz,
+            max_duration_ratio,
+            extensions: BTreeMap::new(),
+        })
     }
 
     /// Materialize an enabled ExtractRegion node as a standalone persisted analysis.
@@ -569,6 +682,13 @@ impl<'a> Evaluator<'a> {
         start: u64,
         end: u64,
     ) -> Result<Arc<ComputedView>, EvaluationError> {
+        if self.graph.get(target).is_some_and(|node| {
+            matches!(&node.operation, Transformation::CreateCorrespondence { .. })
+        }) {
+            return Err(EvaluationError::Invalid(
+                "correspondence nodes do not produce temporal frames".into(),
+            ));
+        }
         let count = self.temporal_frame_count(target)?;
         if start > end || end > count {
             return Err(EvaluationError::Invalid("invalid frame range".into()));
@@ -972,7 +1092,8 @@ fn operation_selection(operation: &Transformation) -> Option<&SelectionId> {
         | Transformation::SetAmplitude { selection_id, .. } => Some(selection_id),
         Transformation::Source { .. }
         | Transformation::Freeze { .. }
-        | Transformation::ExtractRegion { .. } => None,
+        | Transformation::ExtractRegion { .. }
+        | Transformation::CreateCorrespondence { .. } => None,
     }
 }
 
@@ -1199,6 +1320,209 @@ fn quantize_to_scale(
             "scale quantization produced an invalid frequency".into(),
         ))
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrackStatistics {
+    count: usize,
+    mean_frequency_hz: f64,
+    min_frequency_hz: f64,
+    max_frequency_hz: f64,
+    start_seconds: f64,
+    end_seconds: f64,
+}
+
+impl TrackStatistics {
+    fn new(frequency_hz: f64, timestamp_seconds: f64) -> Self {
+        Self {
+            count: 1,
+            mean_frequency_hz: frequency_hz,
+            min_frequency_hz: frequency_hz,
+            max_frequency_hz: frequency_hz,
+            start_seconds: timestamp_seconds,
+            end_seconds: timestamp_seconds,
+        }
+    }
+
+    fn add(&mut self, frequency_hz: f64, timestamp_seconds: f64) {
+        self.count += 1;
+        self.mean_frequency_hz += (frequency_hz - self.mean_frequency_hz) / self.count as f64;
+        self.min_frequency_hz = self.min_frequency_hz.min(frequency_hz);
+        self.max_frequency_hz = self.max_frequency_hz.max(frequency_hz);
+        self.start_seconds = self.start_seconds.min(timestamp_seconds);
+        self.end_seconds = self.end_seconds.max(timestamp_seconds);
+    }
+
+    fn frequency_range_hz(self) -> f64 {
+        self.max_frequency_hz - self.min_frequency_hz
+    }
+
+    fn duration_seconds(self) -> f64 {
+        self.end_seconds - self.start_seconds
+    }
+}
+
+fn track_statistics(
+    view: &ComputedView,
+    analysis_id: &AnalysisId,
+) -> Result<BTreeMap<TrackId, TrackStatistics>, EvaluationError> {
+    let mut tracks = BTreeMap::new();
+    for frame in &view.frames {
+        for computed in &frame.observations {
+            if &computed.analysis_id != analysis_id {
+                return Err(EvaluationError::Invalid(
+                    "correspondence input contains observations from multiple analyses".into(),
+                ));
+            }
+            if !computed.observation.frequency_hz.is_finite()
+                || computed.observation.frequency_hz <= 0.0
+                || !frame.timestamp_seconds.is_finite()
+                || frame.timestamp_seconds < 0.0
+            {
+                return Err(EvaluationError::Invalid(
+                    "correspondence input contains invalid observation data".into(),
+                ));
+            }
+            if let Some(track_id) = &computed.observation.track_id {
+                tracks
+                    .entry(track_id.clone())
+                    .and_modify(|statistics: &mut TrackStatistics| {
+                        statistics.add(computed.observation.frequency_hz, frame.timestamp_seconds)
+                    })
+                    .or_insert_with(|| {
+                        TrackStatistics::new(
+                            computed.observation.frequency_hz,
+                            frame.timestamp_seconds,
+                        )
+                    });
+            }
+        }
+    }
+    if tracks.values().any(|statistics| {
+        !statistics.mean_frequency_hz.is_finite()
+            || !statistics.frequency_range_hz().is_finite()
+            || !statistics.duration_seconds().is_finite()
+    }) {
+        return Err(EvaluationError::Invalid(
+            "track statistics exceed the finite numeric range".into(),
+        ));
+    }
+    Ok(tracks)
+}
+
+fn correspondence_cost(
+    source: TrackStatistics,
+    target: TrackStatistics,
+    max_mean_frequency_difference_hz: f64,
+    max_duration_ratio: f64,
+) -> Option<f64> {
+    let mean_frequency_difference = (source.mean_frequency_hz - target.mean_frequency_hz).abs();
+    if mean_frequency_difference > max_mean_frequency_difference_hz {
+        return None;
+    }
+
+    let source_duration = source.duration_seconds();
+    let target_duration = target.duration_seconds();
+    let duration_ratio = match (source_duration, target_duration) {
+        (0.0, 0.0) => 1.0,
+        (0.0, _) | (_, 0.0) => f64::INFINITY,
+        _ => (source_duration / target_duration).max(target_duration / source_duration),
+    };
+    if !duration_ratio.is_finite() || duration_ratio > max_duration_ratio {
+        return None;
+    }
+
+    let mean_frequency_cost = if max_mean_frequency_difference_hz == 0.0 {
+        0.0
+    } else {
+        mean_frequency_difference / max_mean_frequency_difference_hz
+    };
+    let source_range = source.frequency_range_hz();
+    let target_range = target.frequency_range_hz();
+    let range_scale = source_range.max(target_range);
+    let range_cost = if range_scale == 0.0 {
+        0.0
+    } else {
+        (source_range - target_range).abs() / range_scale
+    };
+    let duration_cost = if max_duration_ratio == 1.0 {
+        0.0
+    } else {
+        (duration_ratio - 1.0) / (max_duration_ratio - 1.0)
+    };
+    let cost = mean_frequency_cost + range_cost + duration_cost;
+    cost.is_finite().then_some(cost)
+}
+
+fn assign_correspondence_tracks(
+    source: &BTreeMap<TrackId, TrackStatistics>,
+    target: &BTreeMap<TrackId, TrackStatistics>,
+    max_mean_frequency_difference_hz: f64,
+    max_duration_ratio: f64,
+) -> Result<Vec<(TrackId, TrackId, f64)>, EvaluationError> {
+    let source_tracks: Vec<_> = source.iter().collect();
+    let target_tracks: Vec<_> = target.iter().collect();
+    let source_count = source_tracks.len();
+    let target_count = target_tracks.len();
+    let size = source_count
+        .checked_add(target_count)
+        .ok_or_else(|| EvaluationError::Invalid("correspondence matrix size overflow".into()))?;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    size.checked_mul(size)
+        .ok_or_else(|| EvaluationError::Invalid("correspondence matrix size overflow".into()))?;
+
+    const UNMATCHED_COST: f64 = 4.0;
+    let forbidden_cost = UNMATCHED_COST * (size as f64 + 1.0);
+    let mut costs = vec![vec![0.0; size]; size];
+    for (source_index, (_, source_statistics)) in source_tracks.iter().enumerate() {
+        for (target_index, (_, target_statistics)) in target_tracks.iter().enumerate() {
+            costs[source_index][target_index] = correspondence_cost(
+                **source_statistics,
+                **target_statistics,
+                max_mean_frequency_difference_hz,
+                max_duration_ratio,
+            )
+            .unwrap_or(forbidden_cost);
+        }
+        for dummy_index in 0..source_count {
+            costs[source_index][target_count + dummy_index] = if source_index == dummy_index {
+                UNMATCHED_COST
+            } else {
+                forbidden_cost
+            };
+        }
+    }
+    for target_index in 0..target_count {
+        let row = source_count + target_index;
+        for (candidate, cost) in costs[row][..target_count].iter_mut().enumerate() {
+            *cost = if target_index == candidate {
+                UNMATCHED_COST
+            } else {
+                forbidden_cost
+            };
+        }
+    }
+
+    let assignments = crate::analysis_engine::hungarian_assignment(&costs);
+    let mut result = Vec::new();
+    for (source_index, &target_index) in assignments.iter().take(source_count).enumerate() {
+        if target_index >= target_count {
+            continue;
+        }
+        let (source_track_id, source_statistics) = source_tracks[source_index];
+        let (target_track_id, target_statistics) = target_tracks[target_index];
+        if let Some(cost) = correspondence_cost(
+            *source_statistics,
+            *target_statistics,
+            max_mean_frequency_difference_hz,
+            max_duration_ratio,
+        ) {
+            result.push((source_track_id.clone(), target_track_id.clone(), cost));
+        }
+    }
+    Ok(result)
 }
 
 struct EncodedAnalysis {

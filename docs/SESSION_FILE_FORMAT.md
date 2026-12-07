@@ -16,8 +16,9 @@ their analysis. Neither an analysis cache miss nor opening a session triggers
 reanalysis.
 
 **MUST**, **MUST NOT**, **SHOULD** and **MAY** describe format requirements.
-Version 1.0 defines the core kinds below; future operation, selection,
-renderer and asset kinds require separately versioned specifications.
+Version 1.0 defines the core kinds below, including track correspondence.
+Other future operation, selection, renderer and asset kinds require
+separately versioned specifications.
 
 ## 1. Container
 
@@ -88,7 +89,7 @@ forward-compatibility behavior in section 12.
 
 ## 3. Manifest
 
-Required top-level fields:
+Top-level fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -97,6 +98,7 @@ Required top-level fields:
 | `session` | object | Required `id`, `name`, `created_at`, `modified_at`. |
 | `sources` | array | Source records, section 4. |
 | `analyses` | array | Immutable analysis records, section 5. |
+| `correspondence_sets` | array, optional; default `[]` | Persisted track relationships between distinct analyses, section 6. |
 | `nodes` | array | Immutable graph nodes, section 6. |
 | `selections` | array | Immutable selection revisions, section 7. |
 | `layer_revisions` | array | Immutable layer definitions, section 8. |
@@ -201,10 +203,11 @@ when requested. Loading stored data MUST NOT start an analysis job.
 ## 6. Transformation graph serialization
 
 Each node has required `id`, `kind`, integer `kind_version`, `inputs` (ordered
-node-ID array), `enabled` (boolean), `output_kind` (`temporal` or `static`),
-and `params` (object). All node IDs referenced by the retained session must
-exist, and the graph MUST be acyclic. A node is immutable: editing it creates
-a new node ID and, as needed, new descendant paths.
+node-ID array), `enabled` (boolean), `output_kind` (`temporal`, `static`, or
+`correspondence`), and `params` (object). All node IDs referenced by the
+retained session must exist, and the graph MUST be acyclic. A node is
+immutable: editing it creates a new node ID and, as needed, new descendant
+paths.
 
 Version 1.0 defines these node kinds, all with `kind_version: 1`:
 
@@ -218,6 +221,7 @@ Version 1.0 defines these node kinds, all with `kind_version: 1`:
 | `quantize` | One input; same output kind | `base_hz`, `period_ratio`, `degrees_cents`, `tie` (`lower`), `selection_id` |
 | `set_frequency` | One input; same output kind | positive `frequency_hz`, non-null `selection_id` |
 | `set_amplitude` | One input; same output kind | non-negative `amplitude`, non-null `selection_id` |
+| `create_correspondence` | Two temporal source inputs from distinct analyses; `correspondence` | `correspondence_set_id`, `max_mean_frequency_difference_hz`, `max_duration_ratio` |
 
 `selection_id` is an existing selection revision ID or `null`, where `null`
 means all elements. For a disabled unary transform of unchanged material kind,
@@ -248,6 +252,57 @@ The request MUST fall within the input's available time range. Persist the
 resolved frame index and timestamp and verify they still match the immutable
 input; mismatches are errors, not an invitation to select a different frame.
 Freeze exposes the input frame's observation identities.
+
+`create_correspondence` MUST be enabled and take two direct `source` node
+inputs for different analyses. Its output kind is `correspondence`; it does
+not modify either input analysis. `correspondence_set_id` is the ID of the
+persisted result in the top-level `correspondence_sets` registry. The mean
+frequency gate MUST be finite and non-negative. The duration-ratio gate MUST
+be finite and at least `1`.
+
+For each track with observations, compute arithmetic mean frequency,
+frequency range (`max - min`), and duration (`last_timestamp - first_timestamp`).
+Two tracks are admissible only when their mean-frequency difference is within
+`max_mean_frequency_difference_hz` and the larger duration divided by the
+smaller duration is within `max_duration_ratio`. Two zero-duration tracks
+have ratio `1`; one zero-duration and one non-zero-duration track are
+inadmissible. The deterministic Hungarian assignment maximizes admissible
+pair count and then minimizes the sum of these normalized costs:
+
+```text
+mean_cost = mean_frequency_difference / max_mean_frequency_difference_hz
+range_cost = abs(source_range - target_range) / max(source_range, target_range)
+duration_cost = (duration_ratio - 1) / (max_duration_ratio - 1)
+pair_cost = mean_cost + range_cost + duration_cost
+```
+
+When a mean-frequency gate is zero, admissible equal means have `mean_cost`
+zero. When the duration-ratio gate is one, admissible equal durations have
+`duration_cost` zero. If both frequency ranges are zero, `range_cost` is
+zero. Unmatched tracks are valid; inadmissible pairs MUST NOT be forced.
+
+### Persisted correspondence sets
+
+`correspondence_sets` is an optional top-level array whose default is empty.
+Each record contains:
+
+| Field | Requirement |
+| --- | --- |
+| `id` | Globally unique correspondence-set ID; MUST equal the ID referenced by its creating graph node. |
+| `correspondence.source_analysis_id` | Existing source analysis ID. |
+| `correspondence.target_analysis_id` | Existing analysis ID, different from the source analysis. |
+| `correspondence.matches` | Array of one-to-one track matches; unmatched tracks are omitted. |
+| `max_mean_frequency_difference_hz` | Finite, non-negative gate matching the graph operation. |
+| `max_duration_ratio` | Finite gate of at least `1`, matching the graph operation. |
+
+Each match contains `source_track_id`, `target_track_id`, and finite
+`confidence_score` in `[0, 1]`. Track IDs MUST exist in their respective
+analyses; a source or target track MUST NOT appear more than once in a set.
+Confidence is descriptive normalized-cost metadata, computed as
+`1 - pair_cost / 3`; it is not a probability or a claim that tracks are
+identical or musically equivalent. The set MUST reference the two analyses
+and gates of its `create_correspondence` graph node. Correspondence records
+are session data and do not require reanalysis.
 
 Operations not listed above—including stretch, morph, automation and
 generators—are future kinds, not implied support in a 1.0 reader. A reader

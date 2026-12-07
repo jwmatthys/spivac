@@ -422,8 +422,9 @@ Analysis B → Extract Region
 Track Correspondence → Spectral Morph
 ```
 
-Track correspondence and spectral-region matching remain prerequisites; this
-workflow is future work.
+Track Correspondence is implemented as an explicit relationship between
+distinct analyses. Spectral-region matching and the morphing workflow remain
+future work.
 
 ---
 

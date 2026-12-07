@@ -580,7 +580,45 @@ used by graph operations without re-running analysis on the source audio.
 
 ---
 
-### 10. Future Operation: Spectral Morphing
+### 10. Track Correspondence
+
+**Status: Implemented.** Track correspondence creates explicit, one-to-one
+relationships between tracks belonging to two different persisted analyses.
+A match means the trajectories are considered related under the selected
+criteria; it does not claim that they are identical, musical notes, or
+perceptually equivalent. Tracks remain inferred analysis evidence.
+
+The graph `CreateCorrespondence` operation takes two temporal `Source` nodes
+and produces a persisted `CorrespondenceSet`. This works with extracted
+analyses by adding each extracted analysis as a source node. The operation
+does not modify either analysis, its frequencies, or its amplitudes.
+
+Per-track features are computed from observations:
+
+- Arithmetic mean frequency
+- Frequency range (`max_frequency - min_frequency`)
+- Duration (`last_timestamp - first_timestamp`)
+
+Candidates are admissible only when their mean-frequency difference is at
+most `max_mean_frequency_difference_hz` and their duration ratio is at most
+`max_duration_ratio`. Duration ratio is the larger duration divided by the
+smaller; two zero-duration tracks have a ratio of `1`, while a zero/non-zero
+pair is inadmissible.
+
+Admissible pairs are assigned with Hungarian matching. The normalized cost is
+the sum of mean-frequency difference divided by its gate, frequency-range
+difference divided by the larger range, and duration-ratio distance from `1`
+divided by its gate distance from `1`. A zero mean-frequency gate requires
+exactly equal means; a duration-ratio gate of `1` requires equal durations.
+The assignment maximizes admissible pair count, then minimizes total cost.
+Unmatched tracks are valid and no inadmissible pair is forced.
+
+Each match stores a `confidence_score` derived from normalized cost in the
+range `[0, 1]`. It is descriptive metadata only and is not a probability or a
+claim of correctness. Correspondence sets and their gates are saved with the
+session and validated against the referenced analyses and track IDs.
+
+### 11. Future Operation: Spectral Morphing
 
 **Status: Deferred / Not Implemented.**
 
@@ -601,7 +639,7 @@ Track Correspondence → Spectral Morph
 Prerequisites:
 
 - Region Extraction (implemented)
-- Track Correspondence (not implemented)
+- Track Correspondence (implemented; explicit relationships, not identity)
 - Spectral Region Matching (not implemented)
 
 Morphing must operate on extracted analyses, not directly on audio files.
@@ -610,7 +648,7 @@ model remain future work.
 
 ---
 
-### 11. Partial Trajectory Manipulation
+### 12. Partial Trajectory Manipulation
 
 **Musical Purpose**: Reshape how individual partial tracks evolve over time (vibrato, glissando, fade).
 
@@ -684,7 +722,7 @@ for edit in operations {
 
 ---
 
-### 12. Freeze States
+### 13. Freeze States
 
 **Musical Purpose**: Create snapshots at multiple time points, then compose from frozen states.
 
@@ -732,7 +770,7 @@ TransformOperation::ComposeFromFreezes {
 
 ---
 
-### 13. Generative Spectral Processes
+### 14. Generative Spectral Processes
 
 **Musical Purpose**: Use analysis as seed for algorithmic variation and generation.
 

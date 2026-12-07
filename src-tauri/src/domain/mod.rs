@@ -58,6 +58,7 @@ id_type!(
     SessionId,
     SourceId,
     AnalysisId,
+    CorrespondenceSetId,
     ObservationId,
     TrackId,
     NodeId,
@@ -161,6 +162,37 @@ pub struct Analysis {
     pub frame_count: u64,
     pub track_ids: Vec<TrackId>,
     pub chunks: Vec<ChunkDescriptor>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackMatch {
+    pub source_track_id: TrackId,
+    pub target_track_id: TrackId,
+    pub confidence_score: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackCorrespondence {
+    pub source_analysis_id: AnalysisId,
+    pub target_analysis_id: AnalysisId,
+    pub matches: Vec<TrackMatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrespondenceSet {
+    pub id: CorrespondenceSetId,
+    pub correspondence: TrackCorrespondence,
+    pub max_mean_frequency_difference_hz: f64,
+    pub max_duration_ratio: f64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extensions: Extensions,
 }
@@ -314,6 +346,7 @@ pub struct Selection {
 pub enum MaterialKind {
     Temporal,
     Static,
+    Correspondence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +448,13 @@ pub enum Transformation {
         time_end_seconds: f64,
         min_frequency_hz: f64,
         max_frequency_hz: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    CreateCorrespondence {
+        correspondence_set_id: CorrespondenceSetId,
+        max_mean_frequency_difference_hz: f64,
+        max_duration_ratio: f64,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         extensions: Extensions,
     },
@@ -648,6 +688,8 @@ pub struct Session {
     pub session: SessionMetadata,
     pub sources: Vec<AudioSource>,
     pub analyses: Vec<Analysis>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub correspondence_sets: Vec<CorrespondenceSet>,
     pub nodes: Vec<TransformationNode>,
     pub selections: Vec<Selection>,
     pub layer_revisions: Vec<LayerRevision>,

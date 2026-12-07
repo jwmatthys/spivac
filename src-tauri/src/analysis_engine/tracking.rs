@@ -274,7 +274,7 @@ fn assignment_costs(
     Ok(costs)
 }
 
-fn hungarian_assignment(costs: &[Vec<f64>]) -> Vec<usize> {
+pub(crate) fn hungarian_assignment(costs: &[Vec<f64>]) -> Vec<usize> {
     let size = costs.len();
     let mut row_potentials = vec![0.0; size + 1];
     let mut column_potentials = vec![0.0; size + 1];
