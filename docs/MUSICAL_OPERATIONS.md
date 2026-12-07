@@ -82,6 +82,24 @@ The root must be finite and positive; tolerance must be finite and
 non-negative. Quantization can be scoped to an existing selection and is
 evaluated and persisted as a regular graph operation.
 
+### Harmonic Stretch
+
+The graph `HarmonicStretch` operation applies a frequency change relative to
+an explicitly supplied `fundamental_hz`:
+
+```text
+harmonic_number = frequency / fundamental_hz
+new_harmonic_number = 1 + (harmonic_number - 1) * ratio
+new_frequency = fundamental_hz * new_harmonic_number
+```
+
+The fundamental remains fixed. A ratio of `1` is identity; ratios above `1`
+expand harmonic spacing, and ratios between `0` and `1` compress it. Both
+`fundamental_hz` and `ratio` must be finite and positive; non-finite or
+non-positive results are rejected. The operation can be scoped to an existing
+selection and changes no observation data other than frequency. It does not
+detect or classify harmonics.
+
 ---
 
 ## Foundational Operations

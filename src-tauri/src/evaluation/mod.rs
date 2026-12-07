@@ -628,6 +628,18 @@ impl<'a> Evaluator<'a> {
                             }
                         };
                     }
+                    Transformation::HarmonicStretch {
+                        fundamental_hz,
+                        ratio,
+                        ..
+                    } => {
+                        let frequency = observation.frequency_hz;
+                        observation.frequency_hz = if *ratio == 1.0 {
+                            frequency
+                        } else {
+                            *fundamental_hz + (frequency - *fundamental_hz) * *ratio
+                        };
+                    }
                     Transformation::Gain { multiplier, .. } => observation.amplitude *= multiplier,
                     Transformation::Quantize {
                         base_hz,
@@ -747,6 +759,7 @@ fn operation_selection(operation: &Transformation) -> Option<&SelectionId> {
     match operation {
         Transformation::Transpose { selection_id, .. }
         | Transformation::FrequencyTransform { selection_id, .. }
+        | Transformation::HarmonicStretch { selection_id, .. }
         | Transformation::Gain { selection_id, .. }
         | Transformation::Quantize { selection_id, .. }
         | Transformation::QuantizeToScale { selection_id, .. } => selection_id.as_ref(),

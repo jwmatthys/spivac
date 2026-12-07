@@ -179,6 +179,17 @@ impl TransformationGraph {
                             }
                             selection_id.as_ref()
                         }
+                        Transformation::HarmonicStretch {
+                            fundamental_hz,
+                            ratio,
+                            selection_id,
+                            ..
+                        } => {
+                            if !positive(*fundamental_hz) || !positive(*ratio) {
+                                return Err(invalid("invalid harmonic stretch parameters"));
+                            }
+                            selection_id.as_ref()
+                        }
                         Transformation::Gain {
                             multiplier,
                             selection_id,

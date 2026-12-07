@@ -1,6 +1,6 @@
 # Core implementation status
 
-## Status: Foundation, Phase 2 Milestones 1–4, and Phase 3 Milestones 5–8 complete
+## Status: Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestone 9 complete
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
@@ -16,19 +16,21 @@ the existing graph selection and evaluation model. Phase 3 Milestone 7 adds
 selection-aware additive, multiplicative, exponential, and inversion frequency
 transforms through the existing graph and evaluation model. Phase 3 Milestone 8
 adds tolerance-limited quantization to six built-in scales using logarithmic
-pitch distance. Accepted foundation limitations remain listed below.
+pitch distance. Phase 4 Milestone 9 adds explicit-fundamental harmonic
+stretching and compression through the existing graph evaluator. Accepted
+foundation limitations remain listed below.
 
 ## Implemented
 
 | Module | Current implementation |
 | --- | --- |
-| `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command, playback and built-in scale quantization records. |
+| `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command, playback, built-in scale quantization and harmonic stretch records. |
 | `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; track and track-set selections; observation-backed track freezes; explicit full-analysis integrity verification. |
 | `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
-| `evaluation` | Source, freeze, gain, filter, scale quantize, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
+| `evaluation` | Source, freeze, gain, filter, scale quantize, harmonic stretch, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
 | `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
 Analysis tracks are inferred continuity, not voices or instruments. Peak
@@ -389,6 +391,23 @@ frequency-only changes, graph evaluation, and save/load. The full
 passed **178 tests**, with 3 ignored. Strict all-target no-default-features
 Clippy passed with `-D warnings`.
 
+## Phase 4 — Milestone 9: Harmonic stretching and compression
+
+**Status: implemented and verified on Linux.** `HarmonicStretch` adjusts
+observation frequencies relative to a supplied positive fundamental. A ratio
+of `1` preserves the input exactly, ratios above `1` expand harmonic spacing,
+and ratios between `0` and `1` compress it. The fundamental remains fixed.
+The operation uses existing optional selection scoping; invalid parameters
+and non-finite or non-positive results are rejected. No automatic harmonic
+detection or classification is performed.
+
+Integration tests cover identity, expansion, compression, fixed fundamental,
+frozen-selection scoping, invalid parameters and results, preservation of
+non-frequency fields, graph evaluation, and save/load. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **182 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
 ## Remaining work and risks
 
 1. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
@@ -425,7 +444,7 @@ Clippy passed with `-D warnings`.
 
 ## Recommended next milestone
 
-**Foundation, Phase 2 Milestones 1–4 and Phase 3 Milestones 5–8 are complete.**
+**Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestone 9 are complete.**
 This does not claim exhaustive session-format conformance; unread-chunk
 integrity, aggregate memory use and post-check file replacement remain explicit
 limitations. Current snapshots deliberately do not detect on-disk changes
@@ -443,5 +462,6 @@ The completed analysis pipeline is:
 8. Partial filtering — complete
 9. Frequency transformations — complete
 10. Scale quantization — complete
+11. Harmonic stretching and compression — complete
 
 Tracks represent inferred continuity, not musical objects.

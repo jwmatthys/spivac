@@ -402,6 +402,14 @@ pub enum Transformation {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         extensions: Extensions,
     },
+    HarmonicStretch {
+        fundamental_hz: f64,
+        ratio: f64,
+        #[serde(deserialize_with = "required_option")]
+        selection_id: Option<SelectionId>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
     Gain {
         multiplier: f64,
         #[serde(deserialize_with = "required_option")]
