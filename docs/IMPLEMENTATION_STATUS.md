@@ -1,6 +1,6 @@
 # Core implementation status
 
-## Status: foundation in progress
+## Status: Windows verified; current-revision macOS verification outstanding
 
 The core supports saved analyses, transformation evaluation, non-destructive
 workspace history and branch round trips without an analysis engine. The
@@ -57,23 +57,36 @@ cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
 cargo clippy --manifest-path src-tauri/Cargo.toml --no-default-features --all-targets -- -D warnings
 ```
 
-Local Linux results: **135 tests passed**, with three manual measurements
-ignored by default. This includes snapshot size-boundary, over-limit, growth
-during-read, same-metadata archive replacement, source URI, relink, and
-save/reload coverage. The 100,000-frame measurement was rerun and passed with
-snapshots; the 10,000-frame result below is from the earlier implementation.
-Mutation regression tests now check the explicitly selected snapshot/reload
-boundary rather than immediate detection by already-loaded stores.
-Strict core-only Clippy passes. The source-instrumented results and numeric
-comparison policy are in [COVERAGE_REPORT.md](COVERAGE_REPORT.md). The
-format audit and its gaps are in
-[FORMAT_CONFORMANCE_REPORT.md](FORMAT_CONFORMANCE_REPORT.md).
+Previously verified on Linux: **135 tests passed**, with three manual
+measurements ignored by default. The 100,000-frame measurement was rerun and
+passed with snapshots; the 10,000-frame result below is from the earlier
+implementation. Strict core-only Clippy passed. The source-instrumented
+results and numeric comparison policy are in [COVERAGE_REPORT.md](COVERAGE_REPORT.md).
+
+**Verified locally on native Windows (2026-12-07):** Windows 11 Home
+10.0.26300 (build 26300), x64 / `x86_64-pc-windows-msvc`; rustc and Cargo
+1.99.0, Node 24.20.0, npm 12.2.3. The requested core test command passed:
+136 passed, 3 ignored, 0 failed (139 discovered, including the 0-test
+doc-test target). The separately requested `source_links` command passed all
+12 tests, including Windows-only path-rejection tests. Strict no-default-
+features all-target Clippy passed with `-D warnings`.
+
+`npm ci` succeeded. The exact `npm run build -- --target
+x86_64-pc-windows-msvc` invocation was rejected by npm 12 with
+`EUNKNOWNCONFIG` before the script ran. The direct equivalent
+`npx tauri build --target x86_64-pc-windows-msvc` succeeded and generated:
+`src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/spivac_0.1.0_x64_en-US.msi`
+(4,022,272 bytes) and
+`src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/spivac_0.1.0_x64-setup.exe`
+(2,701,138 bytes). The full app build emitted three Rust warnings; the
+requested strict no-default-features Clippy command emitted none.
+
 The numerical golden test passed on Linux, Windows and macOS for committed
-baseline `b107103`; broader numerical equivalence and the current cache
-identity changes require broader verification. The core-test steps for
-commit `f981344` passed on Linux, Windows and macOS in
-[CI run 47629843002](https://github.com/jwmatthys/spivac/actions/runs/47629843002);
-the expanded URI changes have only been tested on Linux.
+baseline `b107103`. The core-test steps for commit `f981344` passed on Linux,
+Windows and macOS in [CI run 47629843002](https://github.com/jwmatthys/spivac/actions/runs/47629843002).
+Those historical results do not verify the current revision's expanded URI,
+snapshot and cache-identity changes on macOS. The format audit and its
+remaining gaps are in [FORMAT_CONFORMANCE_REPORT.md](FORMAT_CONFORMANCE_REPORT.md).
 
 The reader limits the manifest and each uncompressed analysis chunk to
 64 MiB, archives to 100,000 entries, and compressed in-memory snapshots to
@@ -96,9 +109,10 @@ limitations and reproduction steps are in
 ## Remaining work and risks
 
 1. **Verification blocker:** run the current core and source-link tests on
-   native Windows and macOS. This checkout has only the Linux Rust target and
-   no native runners. Previous CI results are from older commits and are not
-   evidence for these URI, relink, snapshot and size-limit changes.
+   native macOS. Current-revision core tests, Windows-specific URI behavior,
+   strict Clippy and the Windows installer build passed on native Windows.
+   The older macOS baseline runs do not cover the current URI, relink,
+   snapshot and cache-identity changes.
 2. **Accepted limitation:** the 512 MiB snapshot cap is per archive, not a
    process-wide memory budget. Multiple snapshots, decoded chunks and
    caller-held views can collectively exceed available memory. Large archive
@@ -133,12 +147,12 @@ limitations and reproduction steps are in
 
 ## Recommended next phase
 
-**Decision: NO**, the foundation is not complete. The bounded snapshot policy
-and core source-access contract are implemented, and Session Format 1.0 now
-explicitly rejects percent-encoded path separators. Native Windows/macOS
-verification remains a blocker. Unread-chunk integrity, aggregate memory use,
-and post-check file replacement are explicit limitations, not claims of
-verified behavior.
+**Decision: NO**, the foundation is not complete: current-revision native
+macOS verification remains a blocker. Native Windows validation now passes.
+The bounded snapshot policy and core source-access contract are implemented,
+and Session Format 1.0 explicitly rejects percent-encoded path separators.
+Unread-chunk integrity, aggregate memory use, and post-check file replacement
+are explicit limitations, not claims of verified behavior.
 Current snapshots deliberately do not detect on-disk changes until reload. Once the exit
 criteria are met, the requested order is WAV loading, rustfft, peak detection,
 then Hungarian tracking. Tracks represent inferred continuity, not musical

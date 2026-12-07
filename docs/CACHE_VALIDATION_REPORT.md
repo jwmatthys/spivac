@@ -187,3 +187,22 @@ cargo test --release --manifest-path src-tauri/Cargo.toml --no-default-features 
   all chunks; an explicitly whole-view request materializes the full view.
   Concurrency, substantially larger graph depths and hostile workloads are
   not established by this single-threaded measurement.
+
+## Native Windows verification (2026-12-07)
+
+The full no-default-features Rust suite passed on native Windows: 136 passed,
+3 ignored, 0 failed. This includes snapshot immutability, reload-after-
+mutation, same-size/same-mtime archive mutation and cache identity tests.
+The source-link suite passed all 12 tests, including digest-checked relink
+and save/reload persistence. Strict all-target no-default-features Clippy
+passed with `-D warnings`.
+
+The snapshot fingerprint is initialized through `OnceLock`; the
+`snapshot_fingerprint_is_retained_when_chunk_cache_is_cleared` test passed
+and verifies the identity is retained across cache clearing. Cache-hit and
+reload-after-mutation tests also passed on Windows. The direct hash-count
+and timing measurements above were historical Linux instrumentation, not
+repeated on Windows; current Windows evidence is the implementation's
+one-time fingerprint mechanism and passing regression tests, not a new
+platform-specific performance measurement. Current-revision native macOS
+verification remains outstanding.
