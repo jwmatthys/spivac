@@ -1,0 +1,418 @@
+# SPIVAC Visual Design System Specification
+
+**Status:** Draft v1.0
+**Purpose:** Define the visual language, rendering priorities, interaction feedback, and aesthetic principles of the SPIVAC interface.
+
+---
+
+# 1. Design Philosophy
+
+SPIVAC should feel like:
+
+> A professional composition instrument for spectral materials.
+
+SPIVAC should not resemble:
+
+- a DAW
+- a spreadsheet
+- a node editor
+- a debugging tool
+
+The visual emphasis should always remain on the spectrum.
+
+---
+
+# 2. Visual Hierarchy
+
+Priority order:
+
+1. Active Material
+2. Hovered Track
+3. Selected Track
+4. Active Region Selection
+5. Frozen Audition
+6. Reference Materials
+7. Analysis Layers
+8. Diagnostic Layers
+9. Application Chrome
+
+The spectral canvas is always the dominant visual element.
+
+---
+
+# 3. Color System
+
+## Active Material
+
+Primary color:
+
+```text
+Ice Cyan
+```
+
+Purpose:
+
+- active analysis
+- active morph
+- active region
+- active extracted frame
+
+Opacity:
+
+```text
+100%
+```
+
+---
+
+## Reference Materials
+
+Use desaturated color variants.
+
+Examples:
+
+```text
+Bell Material      Amber
+Trombone Material  Lavender
+```
+
+Opacity:
+
+```text
+15–40%
+```
+
+Purpose:
+
+Visual comparison only.
+
+---
+
+## Hovered Track
+
+```text
+White Highlight
+```
+
+Slightly thicker line.
+
+Temporary.
+
+---
+
+## Selected Track
+
+```text
+Bright White
+```
+
+Persistent until deselected.
+
+---
+
+## Frozen Audition
+
+```text
+White
+```
+
+Distinct from the active cyan material.
+
+Indicates currently sustained spectral state.
+
+---
+
+# 4. Canvas Background
+
+Dark theme is primary.
+
+Example range:
+
+```text
+#121417
+#181B1F
+#20242A
+```
+
+Background should be neutral.
+
+Spectral information provides the color.
+
+---
+
+# 5. Typography
+
+## Canvas Labels
+
+Examples:
+
+```text
+C4
++14 cents
+```
+
+or:
+
+```text
+449.8 Hz
+```
+
+Requirements:
+
+- crisp
+- highly legible
+- compact
+- low visual weight
+
+---
+
+## Information Panels
+
+Use a clean modern sans-serif typography system.
+
+Emphasis hierarchy:
+
+- Headings
+- Subheadings
+- Metadata
+- Diagnostics
+
+---
+
+# 6. Hover Labels
+
+Hover labels appear directly on the canvas.
+
+Never place primary pitch information only in the inspector.
+
+## Pitch Mode
+
+```text
+C4
++14 cents
+```
+
+## Frequency Mode
+
+```text
+449.8 Hz
+```
+
+Hover labels:
+
+- appear near the track
+- move with the cursor
+- avoid obscuring trajectories
+
+---
+
+## Region Selection
+
+The active time/frequency region is rendered with a cyan outline and subtle
+translucent fill. Keep the rectangle distinct from active and reference
+trajectories without obscuring spectral material.
+
+Selection geometry stays aligned with the canvas axes and corresponding time
+bounds on the timeline. Selection appears immediately on pointer release;
+do not use a flashing marquee or require confirmation.
+
+Future-capable editing includes moving the entire rectangle, resizing any
+edge, and resizing from any corner. Handles should remain clear and restrained
+so the spectrum stays visually dominant.
+
+---
+
+# 7. Pitch Grid
+
+Optional layer.
+
+Displays note references:
+
+```text
+C6
+B5
+A5
+G5
+...
+```
+
+Rendered as subtle horizontal guide lines.
+
+Purpose:
+
+- composition
+- quantization
+- morph evaluation
+
+The grid must never dominate the spectrum.
+
+---
+
+# 8. Marker Design
+
+Markers are timeline-only objects.
+
+Example:
+
+```text
+A
+B
+C
+```
+
+Markers appear:
+
+- on the timeline
+- aligned with the canvas
+
+Markers do not create materials.
+
+Markers should be visually lightweight.
+
+---
+
+# 9. Extracted Frame Design
+
+Extracted Frames appear in the Material Browser.
+
+Suggested icon:
+
+```text
+◇
+```
+
+or
+
+```text
+◈
+```
+
+Extracted Frames are persistent compositional materials.
+
+---
+
+# 10. Morph Visualization
+
+Display all morphs using layered rendering.
+
+Example:
+
+```text
+Source Overlay      25%
+Morph              100%
+Target Overlay      25%
+```
+
+The current morph state remains visually dominant.
+
+---
+
+# 11. Correspondence Layer
+
+Disabled by default.
+
+When enabled:
+
+- show track relationships
+- highlight related trajectories
+- avoid full-canvas clutter
+
+Recommended behavior:
+
+Selecting a track highlights matching tracks.
+
+Avoid displaying large numbers of crossing lines.
+
+---
+
+# 12. Analysis Layers
+
+Analysis layers are overlays.
+
+Examples:
+
+```text
+Observations
+Track IDs
+Correspondence
+Region Matches
+```
+
+They should never replace the spectrum.
+
+The spectrum remains visible at all times.
+
+---
+
+# 13. Inspector Panel
+
+Toggle:
+
+```text
+I
+```
+
+Contains:
+
+- material metadata
+- transformation settings
+- match summaries
+- diagnostics
+- export tools
+
+The inspector should not be required for ordinary composition.
+
+---
+
+# 14. Animation and Feedback
+
+Animations should be subtle.
+
+Examples:
+
+- marker creation
+- extraction events
+- material selection
+- freeze activation
+
+Target feel:
+
+```text
+Precise
+Responsive
+Professional
+```
+
+Not playful.
+
+---
+
+# 15. Accessibility
+
+Requirements:
+
+- colorblind-safe differentiation
+- high contrast text
+- keyboard-first workflow support
+- scalable UI
+
+The interface should remain usable without reliance on color alone.
+
+---
+
+# 16. Long-Term Visual Identity
+
+SPIVAC should ultimately feel like:
+
+> Illustrator for spectral composition.
+
+The user should perceive:
+
+- spectral materials
+- trajectories
+- transformations
+- relationships
+
+rather than implementation details.
+
+The spectrum remains the visual center of the application.
