@@ -164,6 +164,12 @@ Extracted Frames can:
 - be exported
 - be saved with the project
 
+**Current Phase 3 limitation:** the backend does not yet materialize an
+Extracted Frame. Until that capability is implemented, pressing `X` without an
+active region reports that frame extraction is unavailable; the UI does not
+create a demonstration or substitute material. Freeze remains an audition
+operation and does not create an Extracted Frame.
+
 ---
 
 # 7. Extract Regions

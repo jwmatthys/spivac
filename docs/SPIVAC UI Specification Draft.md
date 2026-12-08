@@ -84,6 +84,30 @@ The selected material determines:
 
 Internal objects such as graph nodes, correspondence sets, and evaluator caches are not shown.
 
+### Session Material Mapping
+
+The browser is populated from the open session. User-facing groups map to
+persisted or evaluable session objects as follows:
+
+| Browser group | Session object |
+| --- | --- |
+| Analyses | Persisted analysis records, excluding recognized derived-analysis backends |
+| Regions | Persisted `spivac.region_extraction` analyses and unmaterialized region-selection graph nodes |
+| Extracted Frames | Persisted frame materials, when frame materialization is supported |
+| Morph Materials | Persisted `spivac.spectral_morph` analyses |
+| Derived Materials | Other evaluable temporal/static transformation nodes |
+
+Freeze is an audition operation, not a material, and is not listed in the
+Material Browser. Internal IDs are used only to connect UI selections to
+session commands; they are not displayed as material names.
+
+The Phase 3 desktop bridge exposes these commands:
+
+- `open_session`: open and validate a `.spivac` session, then return its material catalog.
+- `reload_session`: reload the active session from disk and refresh its catalog.
+- `get_material_view`: evaluate a selected material and return display-ready observations.
+- `extract_region`: persist the selected region as a derived analysis, save the session, and return the refreshed catalog.
+
 ---
 
 ## 4. Timeline and Playhead

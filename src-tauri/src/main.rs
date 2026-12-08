@@ -2,15 +2,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod analysis;
-mod transform;
-mod io;
 mod audio;
+mod io;
+mod transform;
+mod ui;
 
 fn main() {
     env_logger::init();
 
     tauri::Builder::default()
+        .manage(ui::UiState::default())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             analysis::analyze_file,
             analysis::get_analysis_info,
@@ -23,6 +26,10 @@ fn main() {
             transform::scale_frequency_log,
             audio::start_playback,
             audio::stop_playback,
+            ui::open_session,
+            ui::reload_session,
+            ui::get_material_view,
+            ui::extract_region,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
