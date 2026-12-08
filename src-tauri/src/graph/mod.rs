@@ -92,6 +92,7 @@ impl TransformationGraph {
         selections: &[Selection],
     ) -> Result<(), GraphError> {
         let analysis_ids: BTreeSet<_> = analyses.iter().map(|a| &a.id).collect();
+        let mut graph_result_ids = BTreeSet::new();
         for id in self.topological_order()? {
             let node = &self.nodes[&id];
             let invalid = |reason: &str| GraphError::InvalidNode {
@@ -101,10 +102,25 @@ impl TransformationGraph {
             if node.kind_version != 1 {
                 return Err(invalid("unsupported node version"));
             }
-            let input_kind = match node.inputs.as_slice() {
-                [] => None,
-                [input] => Some(self.nodes[input].output_kind),
-                _ => return Err(invalid("expected at most one input")),
+            if node.inputs.len() > 1
+                && !matches!(
+                    node.operation,
+                    Transformation::CreateCorrespondence { .. }
+                        | Transformation::CreateRegionMatch { .. }
+                        | Transformation::CreateSpectralMorph { .. }
+                )
+            {
+                return Err(invalid("expected at most one input"));
+            }
+            let input_kinds: Vec<_> = node
+                .inputs
+                .iter()
+                .map(|input| self.nodes[input].output_kind)
+                .collect();
+            let input_kind = if input_kinds.len() == 1 {
+                input_kinds.first().copied()
+            } else {
+                None
             };
             let selection = match &node.operation {
                 Transformation::Source { analysis_id, .. } => {
@@ -141,7 +157,193 @@ impl TransformationGraph {
                     }
                     None
                 }
+                Transformation::CreateCorrespondence {
+                    correspondence_set_id,
+                    max_mean_frequency_difference_hz,
+                    max_duration_ratio,
+                    ..
+                } => {
+                    let source_analysis_id =
+                        node.inputs
+                            .first()
+                            .and_then(|input| match &self.nodes[input].operation {
+                                Transformation::Source { analysis_id, .. } => Some(analysis_id),
+                                _ => None,
+                            });
+                    let target_analysis_id =
+                        node.inputs
+                            .get(1)
+                            .and_then(|input| match &self.nodes[input].operation {
+                                Transformation::Source { analysis_id, .. } => Some(analysis_id),
+                                _ => None,
+                            });
+                    if !node.enabled
+                        || node.output_kind != MaterialKind::Correspondence
+                        || input_kinds != [MaterialKind::Temporal, MaterialKind::Temporal]
+                        || source_analysis_id.is_none()
+                        || target_analysis_id.is_none()
+                        || source_analysis_id == target_analysis_id
+                        || !nonnegative(*max_mean_frequency_difference_hz)
+                        || !max_duration_ratio.is_finite()
+                        || *max_duration_ratio < 1.0
+                        || !graph_result_ids.insert(correspondence_set_id.as_str())
+                    {
+                        return Err(invalid("invalid track correspondence inputs or parameters"));
+                    }
+                    None
+                }
+                Transformation::CreateRegionMatch {
+                    region_match_id,
+                    correspondence_set_id,
+                    ..
+                } => {
+                    let source_analysis_id =
+                        node.inputs
+                            .first()
+                            .and_then(|input| match &self.nodes[input].operation {
+                                Transformation::Source { analysis_id, .. } => Some(analysis_id),
+                                _ => None,
+                            });
+                    let target_analysis_id =
+                        node.inputs
+                            .get(1)
+                            .and_then(|input| match &self.nodes[input].operation {
+                                Transformation::Source { analysis_id, .. } => Some(analysis_id),
+                                _ => None,
+                            });
+                    let correspondence_node =
+                        node.inputs.get(2).and_then(|input| self.nodes.get(input));
+                    let correspondence_matches = correspondence_node.is_some_and(|candidate| {
+                        matches!(
+                            &candidate.operation,
+                            Transformation::CreateCorrespondence {
+                                correspondence_set_id: candidate_id,
+                                ..
+                            } if candidate_id == correspondence_set_id
+                        )
+                    });
+                    let correspondence_analyses_match =
+                        correspondence_node.is_some_and(|candidate| {
+                            candidate.inputs.len() == 2
+                                && source_analysis_id.is_some()
+                                && target_analysis_id.is_some()
+                                && candidate.inputs.first().and_then(|input| {
+                                    match &self.nodes[input].operation {
+                                        Transformation::Source { analysis_id, .. } => {
+                                            Some(analysis_id)
+                                        }
+                                        _ => None,
+                                    }
+                                }) == source_analysis_id
+                                && candidate.inputs.get(1).and_then(|input| {
+                                    match &self.nodes[input].operation {
+                                        Transformation::Source { analysis_id, .. } => {
+                                            Some(analysis_id)
+                                        }
+                                        _ => None,
+                                    }
+                                }) == target_analysis_id
+                        });
+                    if !node.enabled
+                        || node.output_kind != MaterialKind::RegionMatch
+                        || input_kinds
+                            != [
+                                MaterialKind::Temporal,
+                                MaterialKind::Temporal,
+                                MaterialKind::Correspondence,
+                            ]
+                        || source_analysis_id.is_none()
+                        || target_analysis_id.is_none()
+                        || source_analysis_id == target_analysis_id
+                        || !correspondence_matches
+                        || !correspondence_analyses_match
+                        || !graph_result_ids.insert(region_match_id.as_str())
+                    {
+                        return Err(invalid("invalid region match inputs or result ID"));
+                    }
+                    None
+                }
+                Transformation::CreateSpectralMorph {
+                    region_match_id,
+                    morph_amount,
+                    ..
+                } => {
+                    let source_analysis_id =
+                        node.inputs
+                            .first()
+                            .and_then(|input| match &self.nodes[input].operation {
+                                Transformation::Source { analysis_id, .. } => Some(analysis_id),
+                                _ => None,
+                            });
+                    let target_analysis_id =
+                        node.inputs
+                            .get(1)
+                            .and_then(|input| match &self.nodes[input].operation {
+                                Transformation::Source { analysis_id, .. } => Some(analysis_id),
+                                _ => None,
+                            });
+                    let region_match_node =
+                        node.inputs.get(2).and_then(|input| self.nodes.get(input));
+                    let region_match_matches = region_match_node.is_some_and(|candidate| {
+                        matches!(
+                            &candidate.operation,
+                            Transformation::CreateRegionMatch {
+                                region_match_id: candidate_id,
+                                ..
+                            } if candidate_id == region_match_id
+                        )
+                    });
+                    let region_match_analyses_match = region_match_node.is_some_and(|candidate| {
+                        candidate.inputs.len() == 3
+                            && source_analysis_id.is_some()
+                            && target_analysis_id.is_some()
+                            && candidate.inputs.first().and_then(|input| {
+                                match &self.nodes[input].operation {
+                                    Transformation::Source { analysis_id, .. } => Some(analysis_id),
+                                    _ => None,
+                                }
+                            }) == source_analysis_id
+                            && candidate.inputs.get(1).and_then(|input| {
+                                match &self.nodes[input].operation {
+                                    Transformation::Source { analysis_id, .. } => Some(analysis_id),
+                                    _ => None,
+                                }
+                            }) == target_analysis_id
+                    });
+                    if !node.enabled
+                        || node.output_kind != MaterialKind::Temporal
+                        || input_kinds
+                            != [
+                                MaterialKind::Temporal,
+                                MaterialKind::Temporal,
+                                MaterialKind::RegionMatch,
+                            ]
+                        || source_analysis_id.is_none()
+                        || target_analysis_id.is_none()
+                        || source_analysis_id == target_analysis_id
+                        || !region_match_matches
+                        || !region_match_analyses_match
+                        || !morph_amount.is_finite()
+                        || !(0.0..=1.0).contains(morph_amount)
+                    {
+                        return Err(invalid("invalid spectral morph inputs or parameters"));
+                    }
+                    None
+                }
                 operation => {
+                    if matches!(
+                        node.output_kind,
+                        MaterialKind::Correspondence | MaterialKind::RegionMatch
+                    ) || input_kinds.iter().any(|kind| {
+                        matches!(
+                            kind,
+                            MaterialKind::Correspondence | MaterialKind::RegionMatch
+                        )
+                    }) {
+                        return Err(invalid(
+                            "relationship outputs require a relationship operation",
+                        ));
+                    }
                     if input_kind != Some(node.output_kind) {
                         return Err(invalid("transform input and output kinds must match"));
                     }
@@ -158,6 +360,55 @@ impl TransformationGraph {
                                 return Err(invalid("invalid transposition amount"));
                             }
                             selection_id.as_ref()
+                        }
+                        Transformation::FrequencyTransform {
+                            mode, selection_id, ..
+                        } => {
+                            let valid = match mode {
+                                FrequencyTransformMode::Additive { delta_hz } => {
+                                    delta_hz.is_finite()
+                                }
+                                FrequencyTransformMode::Multiplicative { ratio } => {
+                                    positive(*ratio)
+                                }
+                                FrequencyTransformMode::Exponential { exponent, pivot_hz } => {
+                                    positive(*exponent) && positive(*pivot_hz)
+                                }
+                                FrequencyTransformMode::Invert { pivot_hz } => positive(*pivot_hz),
+                            };
+                            if !valid {
+                                return Err(invalid("invalid frequency transform parameters"));
+                            }
+                            selection_id.as_ref()
+                        }
+                        Transformation::HarmonicStretch {
+                            fundamental_hz,
+                            ratio,
+                            selection_id,
+                            ..
+                        } => {
+                            if !positive(*fundamental_hz) || !positive(*ratio) {
+                                return Err(invalid("invalid harmonic stretch parameters"));
+                            }
+                            selection_id.as_ref()
+                        }
+                        Transformation::ExtractRegion {
+                            time_start_seconds,
+                            time_end_seconds,
+                            min_frequency_hz,
+                            max_frequency_hz,
+                            ..
+                        } => {
+                            if !time_start_seconds.is_finite()
+                                || !time_end_seconds.is_finite()
+                                || time_start_seconds > time_end_seconds
+                                || !nonnegative(*min_frequency_hz)
+                                || !nonnegative(*max_frequency_hz)
+                                || min_frequency_hz > max_frequency_hz
+                            {
+                                return Err(invalid("invalid spectral region bounds"));
+                            }
+                            None
                         }
                         Transformation::Gain {
                             multiplier,
@@ -191,6 +442,17 @@ impl TransformationGraph {
                             }
                             selection_id.as_ref()
                         }
+                        Transformation::QuantizeToScale {
+                            root_frequency_hz,
+                            tolerance_cents,
+                            selection_id,
+                            ..
+                        } => {
+                            if !positive(*root_frequency_hz) || !nonnegative(*tolerance_cents) {
+                                return Err(invalid("invalid scale quantization parameters"));
+                            }
+                            selection_id.as_ref()
+                        }
                         Transformation::SetFrequency {
                             frequency_hz,
                             selection_id,
@@ -211,8 +473,12 @@ impl TransformationGraph {
                             }
                             Some(selection_id)
                         }
-                        Transformation::Source { .. } | Transformation::Freeze { .. } => {
-                            return Err(invalid("unexpected structural operation"));
+                        Transformation::Source { .. }
+                        | Transformation::Freeze { .. }
+                        | Transformation::CreateCorrespondence { .. }
+                        | Transformation::CreateRegionMatch { .. }
+                        | Transformation::CreateSpectralMorph { .. } => {
+                            return Err(invalid("unexpected structural operation"))
                         }
                     }
                 }

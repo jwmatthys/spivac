@@ -58,6 +58,8 @@ id_type!(
     SessionId,
     SourceId,
     AnalysisId,
+    CorrespondenceSetId,
+    RegionMatchId,
     ObservationId,
     TrackId,
     NodeId,
@@ -165,6 +167,75 @@ pub struct Analysis {
     pub extensions: Extensions,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackMatch {
+    pub source_track_id: TrackId,
+    pub target_track_id: TrackId,
+    pub confidence_score: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackCorrespondence {
+    pub source_analysis_id: AnalysisId,
+    pub target_analysis_id: AnalysisId,
+    pub matches: Vec<TrackMatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrespondenceSet {
+    pub id: CorrespondenceSetId,
+    pub correspondence: TrackCorrespondence,
+    pub max_mean_frequency_difference_hz: f64,
+    pub max_duration_ratio: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrackCorrespondenceRef {
+    pub source_track_id: TrackId,
+    pub target_track_id: TrackId,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionMatchStatistics {
+    #[serde(deserialize_with = "required_option")]
+    pub average_frequency_difference_hz: Option<f64>,
+    #[serde(deserialize_with = "required_option")]
+    pub average_duration_ratio: Option<f64>,
+    pub matched_duration_seconds: f64,
+    pub matched_observation_count: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionMatch {
+    pub id: RegionMatchId,
+    pub source_analysis_id: AnalysisId,
+    pub target_analysis_id: AnalysisId,
+    pub correspondence_set_id: CorrespondenceSetId,
+    pub track_correspondences: Vec<TrackCorrespondenceRef>,
+    pub matched_track_count: u64,
+    pub unmatched_source_track_count: u64,
+    pub unmatched_target_track_count: u64,
+    pub statistics: RegionMatchStatistics,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: Extensions,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourceLocation {
@@ -231,6 +302,12 @@ pub enum SelectionRule {
         version: u64,
         min_hz: f64,
         max_hz: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    AmplitudeThreshold {
+        version: u64,
+        min_amplitude: f64,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         extensions: Extensions,
     },
@@ -308,6 +385,8 @@ pub struct Selection {
 pub enum MaterialKind {
     Temporal,
     Static,
+    Correspondence,
+    RegionMatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +396,28 @@ pub enum TransposeUnit {
     Ratio,
     Semitones,
     Cents,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FrequencyTransformMode {
+    Additive { delta_hz: f64 },
+    Multiplicative { ratio: f64 },
+    Exponential { exponent: f64, pivot_hz: f64 },
+    Invert { pivot_hz: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuantizationScale {
+    #[serde(rename = "chromatic_12_tet")]
+    Chromatic12Tet,
+    #[serde(rename = "chromatic_24_tet")]
+    Chromatic24Tet,
+    Major,
+    NaturalMinor,
+    PentatonicMajor,
+    PentatonicMinor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +468,48 @@ pub enum Transformation {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         extensions: Extensions,
     },
+    FrequencyTransform {
+        mode: FrequencyTransformMode,
+        #[serde(deserialize_with = "required_option")]
+        selection_id: Option<SelectionId>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    HarmonicStretch {
+        fundamental_hz: f64,
+        ratio: f64,
+        #[serde(deserialize_with = "required_option")]
+        selection_id: Option<SelectionId>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    ExtractRegion {
+        time_start_seconds: f64,
+        time_end_seconds: f64,
+        min_frequency_hz: f64,
+        max_frequency_hz: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    CreateCorrespondence {
+        correspondence_set_id: CorrespondenceSetId,
+        max_mean_frequency_difference_hz: f64,
+        max_duration_ratio: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    CreateRegionMatch {
+        region_match_id: RegionMatchId,
+        correspondence_set_id: CorrespondenceSetId,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    CreateSpectralMorph {
+        region_match_id: RegionMatchId,
+        morph_amount: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
     Gain {
         multiplier: f64,
         #[serde(deserialize_with = "required_option")]
@@ -385,6 +528,15 @@ pub enum Transformation {
         period_ratio: f64,
         degrees_cents: Vec<f64>,
         tie: TieRule,
+        #[serde(deserialize_with = "required_option")]
+        selection_id: Option<SelectionId>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extensions: Extensions,
+    },
+    QuantizeToScale {
+        root_frequency_hz: f64,
+        scale: QuantizationScale,
+        tolerance_cents: f64,
         #[serde(deserialize_with = "required_option")]
         selection_id: Option<SelectionId>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -588,6 +740,10 @@ pub struct Session {
     pub session: SessionMetadata,
     pub sources: Vec<AudioSource>,
     pub analyses: Vec<Analysis>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub correspondence_sets: Vec<CorrespondenceSet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub region_matches: Vec<RegionMatch>,
     pub nodes: Vec<TransformationNode>,
     pub selections: Vec<Selection>,
     pub layer_revisions: Vec<LayerRevision>,

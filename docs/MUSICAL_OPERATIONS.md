@@ -20,6 +20,125 @@ guaranteed voices. Musical objects and selections can use that evidence
 without depending on the analysis backend. See
 [the tracking contract](PHASE2_ARCHITECTURE_REVISION.md#tracking-contract).
 
+### Track Selection and Extraction
+
+`AnalysisStore::select_track` and `select_tracks` create captured track
+selections scoped to one analysis. Track sets are deduplicated; an empty set
+selects no observations, and unknown track IDs are errors. Existing graph
+`Filter` operations with `KeepSelected` apply these selections to produce the
+observation subset.
+
+`AnalysisStore::freeze_track` captures the selected track's exact observation
+IDs, scoped to its source analysis. The resulting captured observation
+selection can be saved and used by later graph operations; new observations or
+analyses do not expand that frozen set. These are references to analysis
+evidence, not inferred notes, voices, instruments, or other musical objects.
+
+### Observation Filtering
+
+Live `FrequencyRange` and `AmplitudeThreshold` observation selections are
+evaluated by the existing graph `Filter` operation. Frequency bounds are
+inclusive, and amplitude filtering retains observations whose amplitude is at
+least the configured minimum. A filter can follow a captured track or frozen
+observation selection by anchoring its selection to the preceding graph node.
+
+### Observation Frequency Transformations
+
+The graph `FrequencyTransform` operation changes observation frequencies
+without changing amplitudes, phases, timestamps, track references, selection
+membership, or provenance. It can apply to all observations or to an existing
+selection:
+
+- **Additive:** `f' = f + delta_hz`; the delta may be positive or negative.
+- **Multiplicative:** `f' = f * ratio`; the ratio must be positive and finite.
+- **Exponential:** `f' = pivot_hz * (f / pivot_hz)^exponent`; the positive,
+  finite pivot remains fixed. An exponent of `1` is identity; values between
+  `0` and `1` compress around the pivot, and values above `1` expand.
+- **Invert:** `f' = pivot_hz^2 / f`; the positive, finite pivot remains fixed.
+
+Non-finite or non-positive resulting frequencies are rejected. The operation
+uses the existing graph evaluation and session serialization; it adds no
+analysis, tracking, or musical interpretation.
+
+#### Future FrequencyTransform Extension: Polynomial Mapping
+
+**Status: Deferred / Future Feature — Not Implemented.**
+
+Polynomial mapping is a future extension of `FrequencyTransform`. It operates
+directly on observation frequencies and, unlike `HarmonicStretch`, does not
+require harmonic analysis. Its proposed form is nonlinear spectral warping
+around a pivot frequency:
+
+```text
+x = frequency_hz - pivot_hz
+frequency_hz' = pivot_hz + a1*x + a2*x² + a3*x³ + ...
+```
+
+Potential API:
+
+```rust
+Polynomial {
+    pivot_hz: f64,
+    coefficients: Vec<f64>,
+}
+```
+
+Potential uses:
+
+- Nonlinear spectral warping
+- Bell-like spectra
+- Inharmonic timbres
+- Asymmetric frequency distortion
+- Custom spectral-space composition
+
+Classification:
+
+- `FrequencyTransform`: ✓ Polynomial Mapping
+- `HarmonicStretch`: ✗ Polynomial Mapping
+
+Polynomial mapping acts directly on frequency and assumes no harmonic series,
+fundamental frequency, or harmonic numbering.
+
+### Scale Quantization
+
+The graph `QuantizeToScale` operation snaps an observation to its nearest
+degree only when the logarithmic pitch distance is within `tolerance_cents`.
+Scale degrees repeat by octave from `root_frequency_hz`; ties resolve to the
+lower frequency. A zero tolerance is valid, and observations outside the
+tolerance are left unchanged. Only frequency changes; amplitudes, phases,
+timestamps, IDs, track references, selections, and provenance are preserved.
+
+Built-in scale intervals, in cents from the root, are:
+
+- **Chromatic 12-TET:** `[0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100]`
+- **Chromatic 24-TET:** `[0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 800, 850, 900, 950, 1000, 1050, 1100, 1150]`
+- **Major:** `[0, 200, 400, 500, 700, 900, 1100]`
+- **Natural minor:** `[0, 200, 300, 500, 700, 800, 1000]`
+- **Pentatonic major:** `[0, 200, 400, 700, 900]`
+- **Pentatonic minor:** `[0, 300, 500, 700, 1000]`
+
+The root must be finite and positive; tolerance must be finite and
+non-negative. Quantization can be scoped to an existing selection and is
+evaluated and persisted as a regular graph operation.
+
+### Harmonic Stretch
+
+The graph `HarmonicStretch` operation applies a frequency change relative to
+an explicitly supplied `fundamental_hz`:
+
+```text
+harmonic_number = frequency / fundamental_hz
+new_harmonic_number = 1 + (harmonic_number - 1) * ratio
+new_frequency = fundamental_hz * new_harmonic_number
+```
+
+The fundamental remains fixed. A ratio of `1` is identity; ratios above `1`
+expand harmonic spacing, and ratios between `0` and `1` compress it. Both
+`fundamental_hz` and `ratio` must be finite and positive; non-finite or
+non-positive results are rejected. The operation can be scoped to an existing
+selection and changes no observation data other than frequency. It does not
+detect or classify harmonics.
+
 ---
 
 ## Foundational Operations
@@ -417,38 +536,33 @@ for (i, partial) in partials.iter_mut().enumerate() {
 - Analysis
 - Time range (start_seconds, end_seconds)
 - Frequency range (min_hz, max_hz)
-- Optional: smoothing at boundaries
 
 **Transformation Logic**:
 ```
-TransformOperation::ExtractRegion {
-    time_start_seconds: f32,
-    time_end_seconds: f32,
-    freq_min_hz: f32,
-    freq_max_hz: f32,
-    smooth_edges: bool,
+Transformation::ExtractRegion {
+    time_start_seconds: f64,
+    time_end_seconds: f64,
+    min_frequency_hz: f64,
+    max_frequency_hz: f64,
 }
 
-// Apply:
-let new_frames = analysis.frames
-    .iter()
-    .filter(|f| f.timestamp_seconds >= time_start && f.timestamp_seconds <= time_end)
-    .map(|f| {
-        let filtered_partials = f.partials
-            .iter()
-            .filter(|p| p.frequency_hz >= freq_min && p.frequency_hz <= freq_max)
-            .cloned()
-            .collect();
-        
-        SpectralFrame {
-            partials: filtered_partials,
-            ..f
-        }
-    })
-    .collect();
-
-// Result: new Analysis object
+// Evaluate the graph node, then materialize it:
+let extracted = evaluator.extract_region(node_id, new_analysis_id)?;
 ```
+
+The graph operation retains frames whose timestamps are within the inclusive
+time bounds and observations whose frequencies are within the inclusive
+frequency bounds. Matching frames are retained even when the frequency filter
+leaves them empty. Empty results are valid. Materialization creates a normal
+persistable `Analysis`; its local frame indices are consecutive, while source
+sample indices, timestamps, observations, and valid track references are
+preserved. Track IDs are retained only when referenced by an extracted
+observation.
+
+The caller adds the returned analysis and chunk assets to the session, adds a
+`Source` node for the new analysis, and saves the session. The extracted
+analysis can then be loaded, checked with `AnalysisStore::verify_all()`, and
+used by graph operations without re-running analysis on the source audio.
 
 **User Interaction**:
 1. Load analysis
@@ -466,69 +580,116 @@ let new_frames = analysis.frames
 
 ---
 
-### 10. Spectral Morphing
+### 10. Track Correspondence
 
-**Musical Purpose**: Smoothly interpolate between two spectral states over time.
+**Status: Implemented.** Track correspondence creates explicit, one-to-one
+relationships between tracks belonging to two different persisted analyses.
+A match means the trajectories are considered related under the selected
+criteria; it does not claim that they are identical, musical notes, or
+perceptually equivalent. Tracks remain inferred analysis evidence.
 
-**Data Requirements**:
-- Analysis1 (source)
-- Analysis2 (target)
-- Interpolation method (frequency, amplitude, both)
-- Time curve (linear, exponential, spline)
+The graph `CreateCorrespondence` operation takes two temporal `Source` nodes
+and produces a persisted `CorrespondenceSet`. This works with extracted
+analyses by adding each extracted analysis as a source node. The operation
+does not modify either analysis, its frequencies, or its amplitudes.
 
-**Transformation Logic**:
+Per-track features are computed from observations:
+
+- Arithmetic mean frequency
+- Frequency range (`max_frequency - min_frequency`)
+- Duration (`last_timestamp - first_timestamp`)
+
+Candidates are admissible only when their mean-frequency difference is at
+most `max_mean_frequency_difference_hz` and their duration ratio is at most
+`max_duration_ratio`. Duration ratio is the larger duration divided by the
+smaller; two zero-duration tracks have a ratio of `1`, while a zero/non-zero
+pair is inadmissible.
+
+Admissible pairs are assigned with Hungarian matching. The normalized cost is
+the sum of mean-frequency difference divided by its gate, frequency-range
+difference divided by the larger range, and duration-ratio distance from `1`
+divided by its gate distance from `1`. A zero mean-frequency gate requires
+exactly equal means; a duration-ratio gate of `1` requires equal durations.
+The assignment maximizes admissible pair count, then minimizes total cost.
+Unmatched tracks are valid and no inadmissible pair is forced.
+
+Each match stores a `confidence_score` derived from normalized cost in the
+range `[0, 1]`. It is descriptive metadata only and is not a probability or a
+claim of correctness. Correspondence sets and their gates are saved with the
+session and validated against the referenced analyses and track IDs.
+
+### 11. Spectral Region Matching
+
+**Status: Implemented.** `CreateRegionMatch` summarizes how two persisted
+analyses relate using a saved `CorrespondenceSet`. It takes source and target
+analysis nodes plus the graph node that created that set, and produces a
+persisted `RegionMatch`. The set must already be in the session; matching
+relationships are reused rather than recomputed.
+
+A `RegionMatch` stores the source/target analysis IDs, correspondence-set ID,
+the exact matched track references, matched and unmatched track counts, and
+descriptive statistics. The average frequency difference is the mean absolute
+difference between the paired tracks' arithmetic mean frequencies. The
+average duration ratio is the mean of the larger-to-smaller duration ratios;
+two zero-duration tracks have a ratio of `1`. Matched duration is the sum of
+the shorter duration in each matched pair. Matched observation count includes
+observations from both analyses belonging to matched tracks. When there are no
+matches, the two averages are `null`, and duration and observation count are
+zero.
+
+Empty analyses and fully unmatched analyses are valid. Region matching does
+not modify observations, tracks, frequencies, amplitudes, or the correspondence
+set. Results are saved in the session and can be evaluated without the original
+audio files.
+
+### 13. Spectral Morphing
+
+**Status: Implemented.** `CreateSpectralMorph` consumes two analysis source
+nodes and a persisted `RegionMatch`, and materializes a new persistable
+analysis. The graph operation requires `morph_amount` in `[0, 1]`; the
+RegionMatch must refer to the same ordered source and target analyses. It uses
+the recorded track pairs and does not recompute correspondence.
+
+Workflow:
+
+```text
+Analysis A → Region Extraction
+Analysis B → Region Extraction
+Track Correspondence → Spectral Region Matching → Spectral Morph(morph_amount)
 ```
-TransformOperation::Morph {
-    source_analysis: AnalysisId,
-    target_analysis: AnalysisId,
-    duration_seconds: f32,
-    morph_type: MorphType,
-    curve: EasingCurve,
-}
 
-pub enum MorphType {
-    Frequency,       // Morph frequencies only
-    Amplitude,       // Morph amplitudes only
-    Both,            // Morph both
-}
+For `morph_amount = 0` or `1`, the output contains the exact observations and
+frames of the source or target, respectively, with fresh observation and track
+IDs. For intermediate values:
 
-pub enum EasingCurve {
-    Linear,
-    EaseInQuad,
-    EaseOutQuad,
-    EaseInOutCubic,
-    Custom(Vec<f32>),
-}
+- Matched tracks interpolate frequency and amplitude linearly. Observations
+  are aligned by normalized track position; the output count is the larger of
+  the two input track counts, and each track is linearly resampled to that
+  count.
+- Matched timestamps are linearly interpolated. The output frame timeline is
+  the ordered union of input frame timestamps and interpolated timestamps;
+  equal timestamps share an output frame. Sample indices are rounded from
+  timestamp times the source sample rate.
+- Unmatched source and target tracks fade by `1 - morph_amount` and
+  `morph_amount`. Untracked observations use the same fade behavior.
+- Intermediate phase values are unset; phase is not interpolated. Endpoint
+  observations preserve their original phase values.
 
-// Algorithm:
-// 1. Align frames from source and target
-// 2. For each frame t in [0, duration]:
-//    - alpha = t / duration
-//    - ease alpha through curve
-//    - interpolate frequencies/amplitudes
-//    - create intermediate frame
-```
+The output is a normal persisted `Analysis` with `spivac.spectral_morph`
+backend metadata and source, target, RegionMatch, amount, and alignment
+parameters. It can be saved, loaded, checked with `verify_all()`, and added as
+a source node for later graph operations. No WAV file or reanalysis is
+required. Endpoint output preserves the selected input's timing metadata;
+intermediate output uses the source timing metadata and sample rate.
+Correspondence remains descriptive and does not imply track identity or
+musical meaning.
 
-**User Interaction**:
-1. Load two analyses (or use same analysis at different freeze points)
-2. Choose morph parameters (frequency, amplitude, or both)
-3. Set duration (e.g., 3 seconds)
-4. Choose easing curve
-5. Preview plays morphed transition
-6. Apply to create new Analysis spanning both states
-
-**Domain Model Impact**:
-- Morphing Analysis references two source Analyses
-- Morphed frame is computed on-demand or cached
-- Requires temporal alignment (dynamic time warping)
-
-**Musical Example**:
-- Morph from voice → bell = timbral transformation
-- Morph from chord1 → chord2 = harmonic journey
+Spectral-envelope morphing, polynomial frequency mapping, temperament
+mapping, harmonic re-voicing, and modal morphing remain future work.
 
 ---
 
-### 11. Partial Trajectory Manipulation
+### 12. Partial Trajectory Manipulation
 
 **Musical Purpose**: Reshape how individual partial tracks evolve over time (vibrato, glissando, fade).
 
@@ -602,7 +763,7 @@ for edit in operations {
 
 ---
 
-### 12. Freeze States
+### 13. Freeze States
 
 **Musical Purpose**: Create snapshots at multiple time points, then compose from frozen states.
 
@@ -650,7 +811,7 @@ TransformOperation::ComposeFromFreezes {
 
 ---
 
-### 13. Generative Spectral Processes
+### 14. Generative Spectral Processes
 
 **Musical Purpose**: Use analysis as seed for algorithmic variation and generation.
 
@@ -746,7 +907,7 @@ These are built from simpler operations:
 9. Probabilistic Selection ← variation/ensemble
 10. Harmonic Re-voicing ← timbre transformation
 11. Temperament Mapping ← advanced tuning
-12. Spectral Morphing ← complex interpolation
+12. Spectral Morphing ← track-interpolated cross-analysis transformation
 13. Generative Processes ← algorithmic composition
 
 ---

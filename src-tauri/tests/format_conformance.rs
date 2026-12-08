@@ -241,6 +241,21 @@ fn operation_and_selection_variant_fields_are_required() {
             json!({"base_hz":440.0,"period_ratio":2.0,"degrees_cents":[0.0],"tie":"lower","selection_id":null}),
         ),
         (
+            "create_correspondence",
+            json!({
+                "correspondence_set_id":"correspondence_1",
+                "max_mean_frequency_difference_hz":50.0,
+                "max_duration_ratio":2.0
+            }),
+        ),
+        (
+            "create_region_match",
+            json!({
+                "region_match_id":"region_match_1",
+                "correspondence_set_id":"correspondence_1"
+            }),
+        ),
+        (
             "set_frequency",
             json!({"frequency_hz":440.0,"selection_id":"sel1"}),
         ),
@@ -399,6 +414,19 @@ fn frame_and_observation_fields_are_required_and_nullable_fields_are_explicit() 
             "{field}"
         );
     }
+}
+
+#[test]
+fn relationship_registries_default_empty_for_older_manifests() {
+    let (value, _) = example();
+    assert!(value.get("correspondence_sets").is_none());
+    assert!(value.get("region_matches").is_none());
+    let session: Session = serde_json::from_value(value).expect("legacy manifest");
+    assert!(session.correspondence_sets.is_empty());
+    assert!(session.region_matches.is_empty());
+    let serialized = serde_json::to_value(session).expect("serialize session");
+    assert!(serialized.get("correspondence_sets").is_none());
+    assert!(serialized.get("region_matches").is_none());
 }
 
 #[test]

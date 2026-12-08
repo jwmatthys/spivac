@@ -1,7 +1,10 @@
-use crate::domain::{valid_integer, Analysis, AnalysisFrame, Observation, ObservationId, TrackId};
+use crate::domain::{
+    valid_integer, Analysis, AnalysisFrame, ElementRef, NodeId, Observation, ObservationId,
+    Selection, SelectionDefinition, SelectionDomain, SelectionId, TrackId,
+};
 use crate::session::{parse_unique_json, MAX_ANALYSIS_CHUNK_BYTES};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -253,6 +256,84 @@ impl AnalysisStore {
         Ok(result)
     }
 
+    /// Create a captured track selector for use by a graph filter operation.
+    pub fn select_track(
+        &self,
+        selection_id: SelectionId,
+        name: impl Into<String>,
+        anchor_node_id: NodeId,
+        track_id: &TrackId,
+    ) -> Result<Selection, AnalysisError> {
+        self.select_tracks(
+            selection_id,
+            name,
+            anchor_node_id,
+            std::slice::from_ref(track_id),
+        )
+    }
+
+    /// Create a captured selector for the union of the supplied tracks.
+    ///
+    /// Duplicate track IDs are collapsed, and the resulting members are sorted
+    /// deterministically. An empty list creates a valid empty selection.
+    pub fn select_tracks(
+        &self,
+        selection_id: SelectionId,
+        name: impl Into<String>,
+        anchor_node_id: NodeId,
+        track_ids: &[TrackId],
+    ) -> Result<Selection, AnalysisError> {
+        let track_ids: BTreeSet<_> = track_ids.iter().cloned().collect();
+        if let Some(track_id) = track_ids
+            .iter()
+            .find(|track_id| !self.analysis.track_ids.contains(track_id))
+        {
+            return Err(AnalysisError::TrackNotFound(track_id.clone()));
+        }
+
+        Ok(captured_selection(
+            selection_id,
+            name,
+            anchor_node_id,
+            SelectionDomain::Tracks,
+            track_ids
+                .into_iter()
+                .map(|track_id| ElementRef::Track {
+                    analysis_id: self.analysis.id.clone(),
+                    track_id,
+                    extensions: BTreeMap::new(),
+                })
+                .collect(),
+        ))
+    }
+
+    /// Freeze a track as exact observation references, independent of later
+    /// changes to that track's membership.
+    pub fn freeze_track(
+        &mut self,
+        selection_id: SelectionId,
+        name: impl Into<String>,
+        anchor_node_id: NodeId,
+        track_id: &TrackId,
+    ) -> Result<Selection, AnalysisError> {
+        let analysis_id = self.analysis.id.clone();
+        let observations = self.track(track_id)?;
+        Ok(captured_selection(
+            selection_id,
+            name,
+            anchor_node_id,
+            SelectionDomain::Observations,
+            observations
+                .into_iter()
+                .map(|(_, observation)| ElementRef::Observation {
+                    analysis_id: analysis_id.clone(),
+                    observation_id: observation.id,
+                    extensions: BTreeMap::new(),
+                })
+                .collect(),
+        ))
+    }
+
     pub fn verify_all(&mut self) -> Result<(), AnalysisError> {
         let mut observations = BTreeSet::new();
         let mut previous_time = None;
@@ -272,6 +353,26 @@ impl AnalysisStore {
             self.loaded.remove(&index);
         }
         Ok(())
+    }
+}
+
+fn captured_selection(
+    id: SelectionId,
+    name: impl Into<String>,
+    anchor_node_id: NodeId,
+    domain: SelectionDomain,
+    members: Vec<ElementRef>,
+) -> Selection {
+    Selection {
+        id,
+        name: name.into(),
+        anchor_node_id,
+        domain,
+        definition: SelectionDefinition::Captured {
+            members,
+            extensions: BTreeMap::new(),
+        },
+        extensions: BTreeMap::new(),
     }
 }
 

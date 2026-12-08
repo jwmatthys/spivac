@@ -37,6 +37,174 @@ fn frequency(view: &ComputedView) -> f64 {
 }
 
 #[test]
+fn extracted_frames_are_split_into_consecutive_size_limited_chunks() {
+    let analysis_id = AnalysisId::new("extracted").expect("analysis ID");
+    let frames = (0..3)
+        .map(|frame_index| AnalysisFrame {
+            frame_index,
+            sample_index: frame_index * 100,
+            timestamp_seconds: frame_index as f64 * 0.01,
+            observations: Vec::new(),
+            extensions: Extensions::new(),
+        })
+        .collect::<Vec<_>>();
+
+    let EncodedAnalysis { chunks, assets } =
+        encode_analysis_frames_with_limit(&analysis_id, &frames, 100).expect("encode chunks");
+
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|chunk| (chunk.first_frame, chunk.frame_count))
+            .collect::<Vec<_>>(),
+        vec![(0, 1), (1, 1), (2, 1)]
+    );
+    assert_eq!(assets.len(), 3);
+    for (index, chunk) in chunks.iter().enumerate() {
+        let bytes = assets.get(&chunk.path).expect("chunk asset");
+        assert!(bytes.len() <= 100);
+        assert_eq!(chunk.byte_length, bytes.len() as u64);
+        let frame: AnalysisFrame =
+            serde_json::from_slice(bytes.strip_suffix(b"\n").expect("newline")).expect("frame");
+        assert_eq!(frame.frame_index, index as u64);
+    }
+}
+
+#[test]
+fn correspondence_assignment_beats_greedy_pairing() {
+    let statistics = |mean_frequency_hz| TrackStatistics {
+        count: 1,
+        mean_frequency_hz,
+        min_frequency_hz: mean_frequency_hz,
+        max_frequency_hz: mean_frequency_hz,
+        start_seconds: 0.0,
+        end_seconds: 2.0,
+    };
+    let source = BTreeMap::from([
+        (
+            TrackId::new("source_100").expect("track ID"),
+            statistics(100.0),
+        ),
+        (
+            TrackId::new("source_110").expect("track ID"),
+            statistics(110.0),
+        ),
+    ]);
+    let target = BTreeMap::from([
+        (
+            TrackId::new("target_109").expect("track ID"),
+            statistics(109.0),
+        ),
+        (
+            TrackId::new("target_120").expect("track ID"),
+            statistics(120.0),
+        ),
+    ]);
+
+    let assignments =
+        assign_correspondence_tracks(&source, &target, 25.0, 1.0).expect("assign tracks");
+    let assignments = assignments
+        .into_iter()
+        .map(|(source, target, _)| (source, target))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        assignments[&TrackId::new("source_100").unwrap()],
+        TrackId::new("target_109").unwrap()
+    );
+    assert_eq!(
+        assignments[&TrackId::new("source_110").unwrap()],
+        TrackId::new("target_120").unwrap()
+    );
+
+    let hungarian_cost = 9.0 / 25.0 + 10.0 / 25.0;
+    let greedy_cost = 1.0 / 25.0 + 20.0 / 25.0;
+    assert!(hungarian_cost < greedy_cost);
+}
+
+#[test]
+fn correspondence_cost_uses_frequency_range_and_duration() {
+    let statistics = |range: f64, duration: f64| TrackStatistics {
+        count: 1,
+        mean_frequency_hz: 100.0,
+        min_frequency_hz: 100.0 - range / 2.0,
+        max_frequency_hz: 100.0 + range / 2.0,
+        start_seconds: 0.0,
+        end_seconds: duration,
+    };
+    let source = BTreeMap::from([
+        (
+            TrackId::new("source_wide").expect("track ID"),
+            statistics(20.0, 5.0),
+        ),
+        (
+            TrackId::new("source_narrow").expect("track ID"),
+            statistics(2.0, 5.0),
+        ),
+    ]);
+    let target = BTreeMap::from([
+        (
+            TrackId::new("target_wide").expect("track ID"),
+            statistics(18.0, 5.0),
+        ),
+        (
+            TrackId::new("target_narrow").expect("track ID"),
+            statistics(3.0, 5.0),
+        ),
+    ]);
+    let range_assignments =
+        assign_correspondence_tracks(&source, &target, 0.0, 1.0).expect("range matching");
+    let range_pairs: BTreeMap<_, _> = range_assignments
+        .into_iter()
+        .map(|(source, target, _)| (source, target))
+        .collect();
+    assert_eq!(
+        range_pairs[&TrackId::new("source_wide").unwrap()],
+        TrackId::new("target_wide").unwrap()
+    );
+    assert_eq!(
+        range_pairs[&TrackId::new("source_narrow").unwrap()],
+        TrackId::new("target_narrow").unwrap()
+    );
+
+    let source_durations = BTreeMap::from([
+        (
+            TrackId::new("source_short").expect("track ID"),
+            statistics(0.0, 1.0),
+        ),
+        (
+            TrackId::new("source_long").expect("track ID"),
+            statistics(0.0, 10.0),
+        ),
+    ]);
+    let target_durations = BTreeMap::from([
+        (
+            TrackId::new("target_short").expect("track ID"),
+            statistics(0.0, 2.0),
+        ),
+        (
+            TrackId::new("target_long").expect("track ID"),
+            statistics(0.0, 9.0),
+        ),
+    ]);
+    let duration_assignments =
+        assign_correspondence_tracks(&source_durations, &target_durations, 0.0, 20.0)
+            .expect("duration matching");
+    let duration_pairs: BTreeMap<_, _> = duration_assignments
+        .into_iter()
+        .map(|(source, target, _)| (source, target))
+        .collect();
+    assert_eq!(
+        duration_pairs[&TrackId::new("source_short").unwrap()],
+        TrackId::new("target_short").unwrap()
+    );
+    assert_eq!(
+        duration_pairs[&TrackId::new("source_long").unwrap()],
+        TrackId::new("target_long").unwrap()
+    );
+}
+
+#[test]
 fn transpose_by_fifth_preserves_identity() {
     let result = evaluate(Transformation::Transpose {
         unit: TransposeUnit::Semitones,

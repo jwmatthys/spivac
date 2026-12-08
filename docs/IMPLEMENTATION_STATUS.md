@@ -1,30 +1,49 @@
 # Core implementation status
 
-## Status: Foundation complete; Phase 2 Milestone 1 implemented
+## Status: Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestones 9–12 complete
 
 The persisted-session core supports saved analyses, transformation
 evaluation, non-destructive workspace history and branch round trips. The
 foundation platform gate passed native Apple Silicon core, source-link, strict
 Clippy and Tauri DMG validation. Phase 2 Milestone 1 adds WAV loading and raw
-FFT analysis-frame generation; accepted foundation limitations remain listed
-below.
+FFT analysis-frame generation; Milestone 2 adds deterministic frame-local
+spectral peak detection; Milestone 3 adds deterministic Hungarian partial
+tracking; Milestone 4 converts those results to the existing persisted
+analysis model. Phase 3 Milestone 5 adds track-based captured selections and
+observation-level track freezes using that persisted data. Phase 3 Milestone 6
+adds live frequency-range and amplitude-threshold observation filters through
+the existing graph selection and evaluation model. Phase 3 Milestone 7 adds
+selection-aware additive, multiplicative, exponential, and inversion frequency
+transforms through the existing graph and evaluation model. Phase 3 Milestone 8
+adds tolerance-limited quantization to six built-in scales using logarithmic
+pitch distance. Phase 4 Milestone 9 adds explicit-fundamental harmonic
+stretching and compression through the existing graph evaluator. Phase 4
+Milestone 10 adds graph-based spectral-region extraction and materialization
+as reusable persisted analyses. Phase 4 Milestone 11 adds deterministic
+Hungarian track correspondence between distinct analyses, persisted as
+session-level correspondence sets. Accepted foundation limitations remain
+listed below. Phase 4 Milestone 12 summarizes two analyses and their persisted
+track correspondence in a reusable `RegionMatch`.
 
 ## Implemented
 
 | Module | Current implementation |
 | --- | --- |
-| `domain` | Typed IDs and serializable session, analysis, selection, graph, revision, command and playback records. |
-| `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
-| `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; explicit full-analysis integrity verification. |
-| `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing and deterministic raw-spectrum frame generation. |
-| `graph` | DAG, topological order, node and selection-reference validation, cycle detection and parameter validation. |
+| `domain` | Typed IDs and serializable session, analysis, track correspondence, region match, selection, graph, revision, command, playback, built-in scale quantization, harmonic stretch and region extraction records. |
+| `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, persisted correspondence sets and region matches, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
+| `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; track and track-set selections; observation-backed track freezes; explicit full-analysis integrity verification. |
+| `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
+| `graph` | DAG, topological order, node and selection-reference validation, cycle detection, parameter validation, two-analysis correspondence nodes and three-input region-match nodes. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
-| `evaluation` | Source, freeze, gain, filter, quantize, transpose, set-frequency and set-amplitude evaluation; scoped temporal frames; captured and live selections; shareable disposable result cache. |
+| `evaluation` | Source, freeze, gain, filter, scale quantize, harmonic stretch, region extraction/materialization, track correspondence, region matching, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
 | `tests/core_integration.rs` | Save/load and evaluation without source audio, branch checkout, undo/redo, comparison slots and shared cache reuse. |
 
 Analysis tracks are inferred continuity, not voices or instruments. Peak
-detection, partial tracking, musical operations, playback, spectrogram
-rendering and UI integration remain unimplemented.
+detection reports independent frame-local observations; tracking links them
+without assigning musical meaning. Persisted tracks are represented by
+`Analysis.track_ids` and observation `track_id` references, not separate track
+records. Additional musical operations, playback, spectrogram rendering and UI
+integration remain unimplemented.
 
 ## Evaluation and caching
 
@@ -155,8 +174,9 @@ when `M < N`, otherwise `1 + floor((M - N) / H)`. Frame `i` starts at sample
 offset `i * H`; timestamp is `sample_offset / sample_rate`. Each frame stores
 the unnormalized complex bins from DC through Nyquist (`N/2 + 1` bins), along
 with its index, offset, timestamp, FFT/hop sizes and sample rate. The reusable
-engine retains its rustfft planner and work buffer. No peak extraction or
-tracking is performed.
+engine retains its rustfft planner and work buffer. Frame generation does not
+perform peak extraction or tracking; see Milestone 2 for the independent
+peak-detection step.
 
 `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
 passed: **146 passed, 3 ignored, 0 failed**. This includes 10 WAV/frame
@@ -185,6 +205,317 @@ then run the reported executable under `/usr/bin/time -l` with `10`, `60` or
 it also reported three warnings in existing legacy `analysis`, `io` and
 `transform` modules. The strict no-default-features Clippy command above
 reported no warnings.
+
+## Phase 2 — Milestone 2: Deterministic peak detection
+
+**Status: implemented and verified on Linux.** `detect_peaks` accepts one
+`AnalysisFrame` and `PeakDetectionParameters`; it has no state shared between
+frames. It returns `DetectedPeak` values in ascending bin order, with bin
+index, bin-center frequency, raw FFT magnitude and complex-bin phase. Detection
+uses strict local maxima in magnitude, requiring magnitude to be strictly
+greater than `min_magnitude`. DC and the final spectrum bin are tested against
+their single available neighbor. Frequency bounds are inclusive. No
+interpolation, masking, tracking, trajectory construction or musical inference
+is applied. Threshold selection must account for the unnormalized FFT scale
+and any sidelobes from the analysis window.
+
+Defaults are `min_magnitude = 1.0`, `min_frequency_hz = 20.0` and
+`max_frequency_hz = 20,000.0`. Invalid thresholds, frequency ranges, sample
+rates, FFT sizes, bin counts and non-finite spectrum values return explicit
+errors.
+
+Integration tests cover a single sine, two tones, closely spaced tones,
+silence, deterministic low-level noise, DC, Nyquist, deterministic repeated
+output, threshold and frequency bounds, malformed frame input, and the full
+WAV → frames → peaks pipeline.
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
+--test analysis_engine` passed **17 tests**.
+The full no-default-features suite passed **153 tests**, with 3 ignored;
+strict all-target Clippy and formatting checks for the changed Rust files
+passed.
+
+The `analysis_frames` release benchmark now measures frame generation and
+per-frame peak detection separately. These single-run Linux measurements use
+deterministic mono 16-bit, 48 kHz, 440 Hz WAV files, default frame parameters
+and a detection threshold of 150 raw FFT magnitude units. Each frame produced
+one peak (minimum, mean and maximum counts shown); these are local observations,
+not performance guarantees.
+
+| WAV duration | Frames | Frame generation (ms) | Peak detection (ms) | Total peaks | Peaks/frame min / mean / max |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 s | 934 | 8.074 | 5.883 | 934 | 1 / 1.000 / 1 |
+| 60 s | 5,622 | 48.017 | 36.358 | 5,622 | 1 / 1.000 / 1 |
+| 5 min | 28,122 | 248.013 | 225.209 | 28,122 | 1 / 1.000 / 1 |
+
+Reproduce a duration with
+`cargo bench --manifest-path src-tauri/Cargo.toml --no-default-features
+--bench analysis_frames -- 10`, replacing `10` with `60` or `300`.
+
+## Phase 2 — Milestone 3: Hungarian partial tracking
+
+**Status: implemented and verified on Linux.** `track_peaks` takes the ordered
+analysis frames and the detected peaks for each frame. It builds an
+augmented assignment matrix with dummy rows and columns, then solves the
+minimum-cost one-to-one assignment with a pure-Rust Hungarian algorithm.
+Assignment cost is absolute frequency distance in Hz; the configurable
+`max_frequency_deviation_hz` gate defaults to **50 Hz**. Magnitude is retained
+in observations but is not part of the initial cost.
+
+Unmatched peaks start tracks with deterministic `TrackId`s. Unmatched tracks
+end immediately. Empty frames and gaps in frame indices end all active tracks;
+there is no gap filling, resurrection, interpolation, smoothing or assignment
+across a gap. Each track stores start/end frame indices and ordered
+observations containing frame index, timestamp, frequency and magnitude.
+IDs are deterministic within a result, not identities across reanalysis.
+Crossing and ambiguous peaks can still produce identity errors; tracks are
+analysis hypotheses, not voices, notes, instruments or musical objects.
+
+The 9 tracking integration tests cover a stable sine, two tones, crossing
+peaks, appearance/disappearance, silence, a frequency gate, skipped frames,
+determinism/reproducibility, one-to-one matching and a case where Hungarian
+assignment improves on greedy pairing. The full no-default-features suite
+passed **162 tests**, with 3 ignored; strict all-target Clippy and formatting
+checks passed.
+
+The release benchmark measures frame generation, peak detection and tracking
+separately. These single-run Linux measurements use deterministic mono 16-bit,
+48 kHz, 440 Hz WAV files, default frame parameters, a 150-unit peak threshold
+and the 50 Hz tracking gate. Each input frame has one detected peak.
+
+| WAV duration | Frames | Frame generation (ms) | Peak detection (ms) | Tracking (ms) | Tracks | Assignments |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 s | 934 | 8.050 | 6.094 | 0.236 | 1 | 933 |
+| 60 s | 5,622 | 47.180 | 38.722 | 1.546 | 1 | 5,621 |
+| 5 min | 28,122 | 251.492 | 187.081 | 7.232 | 1 | 28,121 |
+
+These are local observations, not performance guarantees. Reproduce each run
+with the benchmark command above, changing the duration argument to `10`,
+`60` or `300`.
+
+## Phase 2 — Milestone 4: Analysis object generation
+
+**Status: implemented and verified on Linux.** The conversion-only
+`convert_to_persistable_analysis` API maps engine frames, detected peaks and
+tracks into the existing domain `Analysis` metadata and JSONL frame chunk.
+Observation IDs are deterministic (`obs_<frame>_<bin>`); tracker IDs are
+preserved, observations are ordered by frequency and bin, and the chunk
+descriptor records its byte length and SHA-256 digest. The persisted analysis
+retains the frame reference, timing, FFT/window, peak-detection and tracking
+parameters. Empty input produces zero frames and no chunk assets.
+
+The converter validates frame, peak and track correspondence and performs no
+detection, tracking or DSP. The existing persistence format has no separate
+track records: tracks are reconstructed from the analysis track-ID list and
+frame observation references. Zero-frequency peaks are explicitly rejected
+because the persisted observation model requires positive frequencies; they
+are not silently discarded.
+
+Integration tests cover a WAV sine end to end through conversion, save, load,
+`AnalysisStore::verify_all`, track reconstruction and graph evaluation without
+rerunning analysis; two-tone deterministic IDs and observation ordering; empty
+analysis; and the zero-frequency schema boundary. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **166 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
+## Phase 3 — Milestone 5: Track selection and extraction
+
+**Status: implemented and verified on Linux.** `AnalysisStore::select_track`
+and `select_tracks` create captured track selections that existing graph
+`Filter` operations consume to return the selected observation subset.
+Multi-track inputs are deduplicated and ordered deterministically; empty
+selections are valid, while unknown track IDs return an explicit error.
+
+`AnalysisStore::freeze_track` snapshots a track as captured observation
+references scoped to the source analysis. Unlike a track selector, the frozen
+selection does not include observations later added to that track and remains
+available after save/load. These operations preserve track provenance without
+assigning musical meaning or adding new DSP or tracking behavior.
+
+Integration tests cover track lookup, missing IDs, empty and overlapping
+multi-track selections, graph filtering, frozen membership after additional
+observations appear, and session save/load. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **169 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
+## Phase 3 — Milestone 6: Partial filtering
+
+**Status: implemented and verified on Linux.** `FrequencyRange` live
+observation selections retain frequencies inclusively between the configured
+minimum and maximum. The new `AmplitudeThreshold` rule retains observations
+with amplitude greater than or equal to its validated, non-negative minimum.
+Both rules use existing captured/live `Selection` records and `Filter` with
+`KeepSelected`; they can be anchored after track or frozen-observation
+selection nodes. No tracking, analysis, or musical interpretation is added.
+
+Integration tests cover empty input, no and all matches, inclusive frequency
+and amplitude boundaries, track selection followed by filtering, frozen
+selection followed by filtering, invalid amplitude thresholds, and
+save/load/evaluation of the persisted graph and rules. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **172 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
+## Phase 3 — Milestone 7: Frequency transformations
+
+**Status: implemented and verified on Linux.** `FrequencyTransform` applies
+additive, multiplicative, exponential, or invert formulas to observation
+frequencies, optionally limited by an existing selection. All other
+observation data, selection membership, and provenance remain unchanged.
+Parameters must be finite; ratios, pivots, and exponential exponents must be
+strictly positive. Non-finite or non-positive results are rejected. The
+exponential calculation uses logarithms to avoid overflow in its intermediate
+frequency-to-pivot ratio, while preserving exact identity at exponent `1`.
+
+Integration tests cover all four modes, positive and negative additive shifts,
+multiplicative octave changes and compression, exponential identity,
+compression and expansion, an extreme frequency-to-pivot ratio, inversion
+twice, invalid parameters and outputs, preservation of non-frequency fields,
+selection/filter/frozen-selection chaining, graph evaluation, and save/load.
+The full `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+suite passed **175 tests**, with 3 ignored. Strict all-target
+no-default-features Clippy passed with `-D warnings`.
+
+## Phase 3 — Milestone 8: Scale quantization
+
+**Status: implemented and verified on Linux.** `QuantizeToScale` snaps
+frequencies to the nearest octave-repeating degree in Chromatic 12-TET,
+Chromatic 24-TET, Major, Natural Minor, Pentatonic Major, or Pentatonic Minor.
+It compares logarithmic pitch distance in cents and only snaps within the
+configured tolerance; otherwise, the frequency remains unchanged. Ties resolve
+to the lower frequency. Root frequencies must be finite and positive, and
+tolerances must be finite and non-negative. Existing selection scoping and
+graph serialization are used, with all non-frequency observation fields
+preserved.
+
+Integration tests cover exact and near scale degrees, all six scales,
+out-of-tolerance values, frozen-selection scoping, invalid parameters,
+frequency-only changes, graph evaluation, and save/load. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **178 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
+## Phase 4 — Milestone 9: Harmonic stretching and compression
+
+**Status: implemented and verified on Linux.** `HarmonicStretch` adjusts
+observation frequencies relative to a supplied positive fundamental. A ratio
+of `1` preserves the input exactly, ratios above `1` expand harmonic spacing,
+and ratios between `0` and `1` compress it. The fundamental remains fixed.
+The operation uses existing optional selection scoping; invalid parameters
+and non-finite or non-positive results are rejected. No automatic harmonic
+detection or classification is performed.
+
+Integration tests cover identity, expansion, compression, fixed fundamental,
+frozen-selection scoping, invalid parameters and results, preservation of
+non-frequency fields, graph evaluation, and save/load. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **182 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
+## Phase 4 — Milestone 10: Spectral region extraction
+
+**Status: implemented and verified on Linux.** `ExtractRegion` filters graph
+frames and observations with inclusive time and frequency bounds.
+`Evaluator::extract_region` materializes the evaluated node as a standalone
+persistable analysis with local consecutive frame indices, preserved sample
+indices and timestamps, and only the track references used by retained
+observations. Empty output is valid. The returned analysis and assets can be
+added to the session, saved, loaded, integrity-verified, and evaluated through
+a new `Source` node without re-running analysis.
+
+Integration tests cover frequency-only, time-only, combined, single-frame,
+full-analysis, and empty extraction; retained tracks; save/load;
+`verify_all()`; source-graph evaluation; downstream transformation; invalid
+bounds; and preserved frame timing. The full
+`cargo test --manifest-path src-tauri/Cargo.toml --no-default-features` suite
+passed **188 tests**, with 3 ignored. Strict all-target no-default-features
+Clippy passed with `-D warnings`.
+
+## Phase 4 — Milestone 11: Track correspondence
+
+**Status: implemented.** `CreateCorrespondence` evaluates two distinct
+analysis-source graph inputs and emits a `CorrespondenceSet`. Per-track mean
+frequency, frequency range, and duration determine admissible candidate costs;
+mean-frequency and duration-ratio gates reject candidates before assignment.
+The existing Hungarian solver assigns one-to-one matches while allowing either
+side to remain unmatched. Confidence scores are descriptive normalized-cost
+metadata only; they do not represent probability, identity, or musical meaning.
+No analysis values are modified.
+
+Correspondence sets persist in the session manifest with their input analysis
+IDs, matched track IDs, confidence scores, and gate parameters. Session
+validation checks analysis/track references, unique assignments, gate values,
+and set-to-graph-operation consistency. Integration tests cover identical
+analyses, deterministic one-to-one matches, unmatched tracks, frequency and
+duration gate rejection, invalid references, graph evaluation, save/load, and
+`verify_all()`. A focused assignment test confirms Hungarian matching beats
+greedy pairing for a counterexample.
+
+The full `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+suite passed **195 tests**, with 3 ignored. Strict all-target no-default-
+features Clippy passed with `-D warnings`.
+
+## Phase 4 — Milestone 12: Spectral region matching
+
+**Status: implemented.** `CreateRegionMatch` consumes two analysis sources and
+the graph node for a persisted `CorrespondenceSet`; it emits a persisted
+`RegionMatch` without recomputing track relationships or modifying either
+analysis. The result retains the exact track-pair references and records
+matched/unmatched track counts, average paired-track mean-frequency
+difference, average duration ratio, matched duration, and matched observation
+count. Matched duration sums the shorter duration of each pair; observation
+count includes matched-track observations from both analyses. With no matches,
+averages are `null` and the duration and observation count are zero.
+
+Empty or fully unmatched analyses are valid. Session validation checks the
+region match against its graph operation, analyses, correspondence set, track
+references, counts, and finite statistics. Integration tests cover identical
+and partial matches, unmatched tracks on either side, empty analyses,
+determinism, graph evaluation, save/load, `verify_all()`, and invalid
+relationships. Spectral Morphing consumes the persisted `RegionMatch` without
+recomputing track relationships.
+
+The full `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+suite passed **199 tests**, with 3 ignored. Strict all-target
+no-default-features Clippy passed with `-D warnings`.
+
+## Phase 4 — Milestone 13: Spectral morphing
+
+**Status: implemented.** `CreateSpectralMorph` consumes two analysis sources
+and a persisted `RegionMatch`, validates that all three inputs refer to the
+same ordered analyses, and materializes a new persistable `Analysis`. It uses
+the recorded track pairs without recomputing correspondence and accepts only
+finite `morph_amount` values in `[0, 1]`.
+
+Matched tracks are aligned by normalized observation position and linearly
+resampled to the larger input track length. Frequency, amplitude, and matched
+timestamps are linearly interpolated. Unmatched tracks and untracked
+observations fade by `1 - morph_amount` on the source side and
+`morph_amount` on the target side. At either endpoint the result contains the
+selected input's observations and frames; output observation and track IDs are
+fresh. Intermediate phase values are unset. The output is stored as a normal
+analysis with morph provenance in its parameters, so it can be saved, loaded,
+verified with `verify_all()`, and used as a new graph source.
+
+Integration tests cover endpoints, midpoint values, unequal track lengths,
+matched and unmatched tracks, empty analyses and matches, deterministic
+materialization, invalid parameters and inputs, persistence, integrity
+verification, and evaluation from the persisted output.
+
+## Future Features
+
+These are roadmap items only; none is implemented:
+
+- Spectral Envelope Morphing — **Not Implemented**
+- Polynomial Frequency Mapping — **Not Implemented**
+- Temperament Mapping — **Not Implemented**
+- Harmonic Re-voicing — **Not Implemented**
+- Modal Morphing — **Not Implemented**
+
+The full `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
+suite passed **201 tests**, with 3 ignored. Strict all-target
+no-default-features Clippy passed with `-D warnings`.
 
 ## Remaining work and risks
 
@@ -222,18 +553,27 @@ reported no warnings.
 
 ## Recommended next milestone
 
-**Foundation remains complete; Phase 2 Milestone 1 is complete.** This does
-not claim exhaustive session-format conformance; unread-chunk integrity,
-aggregate memory use and post-check file replacement remain explicit
+**Foundation, Phase 2 Milestones 1–4, Phase 3 Milestones 5–8, and Phase 4 Milestones 9–11 are complete.**
+This does not claim exhaustive session-format conformance; unread-chunk
+integrity, aggregate memory use and post-check file replacement remain explicit
 limitations. Current snapshots deliberately do not detect on-disk changes
 until reload.
 
-Continue analysis-engine work in the documented order:
+The completed analysis pipeline is:
 
 1. WAV loading — complete
 2. `rustfft` integration — complete
 3. Analysis-frame generation — complete
-4. Peak detection
-5. Hungarian tracking
+4. Peak detection — complete
+5. Hungarian tracking — complete
+6. Conversion to persisted analysis objects — complete
+7. Track selection and extraction — complete
+8. Partial filtering — complete
+9. Frequency transformations — complete
+10. Scale quantization — complete
+11. Harmonic stretching and compression — complete
+12. Spectral region extraction — complete
+13. Track correspondence — complete
+14. Spectral region matching — complete
 
 Tracks represent inferred continuity, not musical objects.

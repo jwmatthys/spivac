@@ -16,8 +16,10 @@ their analysis. Neither an analysis cache miss nor opening a session triggers
 reanalysis.
 
 **MUST**, **MUST NOT**, **SHOULD** and **MAY** describe format requirements.
-Version 1.0 defines the core kinds below; future operation, selection,
-renderer and asset kinds require separately versioned specifications.
+Version 1.0 defines the core kinds below, including track correspondence and
+spectral region matching.
+Other future operation, selection, renderer and asset kinds require
+separately versioned specifications.
 
 ## 1. Container
 
@@ -88,7 +90,7 @@ forward-compatibility behavior in section 12.
 
 ## 3. Manifest
 
-Required top-level fields:
+Top-level fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -97,6 +99,8 @@ Required top-level fields:
 | `session` | object | Required `id`, `name`, `created_at`, `modified_at`. |
 | `sources` | array | Source records, section 4. |
 | `analyses` | array | Immutable analysis records, section 5. |
+| `correspondence_sets` | array, optional; default `[]` | Persisted track relationships between distinct analyses, section 6. |
+| `region_matches` | array, optional; default `[]` | Persisted summaries linking two analyses through a correspondence set, section 6. |
 | `nodes` | array | Immutable graph nodes, section 6. |
 | `selections` | array | Immutable selection revisions, section 7. |
 | `layer_revisions` | array | Immutable layer definitions, section 8. |
@@ -201,10 +205,11 @@ when requested. Loading stored data MUST NOT start an analysis job.
 ## 6. Transformation graph serialization
 
 Each node has required `id`, `kind`, integer `kind_version`, `inputs` (ordered
-node-ID array), `enabled` (boolean), `output_kind` (`temporal` or `static`),
-and `params` (object). All node IDs referenced by the retained session must
-exist, and the graph MUST be acyclic. A node is immutable: editing it creates
-a new node ID and, as needed, new descendant paths.
+node-ID array), `enabled` (boolean), `output_kind` (`temporal`, `static`,
+`correspondence`, or `region_match`), and `params` (object). All node IDs
+referenced by the retained session must exist, and the graph MUST be acyclic. A node is
+immutable: editing it creates a new node ID and, as needed, new descendant
+paths.
 
 Version 1.0 defines these node kinds, all with `kind_version: 1`:
 
@@ -213,11 +218,18 @@ Version 1.0 defines these node kinds, all with `kind_version: 1`:
 | `source` | No inputs; `temporal` | `analysis_id` |
 | `freeze` | One temporal input; `static` | `requested_seconds`, `resolved_frame_index`, `resolved_seconds`, `resolution: "nearest_earlier_on_tie"` |
 | `transpose` | One input; same output kind | `unit` (`hertz`, `ratio`, `semitones`, `cents`), `amount`, `selection_id` |
+| `frequency_transform` | One input; same output kind | `mode` (`additive`, `multiplicative`, `exponential`, `invert` and its mode-specific parameters), `selection_id` |
+| `harmonic_stretch` | One input; same output kind | positive `fundamental_hz`, positive `ratio`, `selection_id` |
+| `extract_region` | One temporal input; `temporal` | inclusive `time_start_seconds`, `time_end_seconds`, `min_frequency_hz`, `max_frequency_hz` |
 | `gain` | One input; same output kind | non-negative `multiplier`, `selection_id` |
 | `filter` | One input; same output kind | `mode` (`keep_selected` or `remove_selected`), non-null `selection_id` |
 | `quantize` | One input; same output kind | `base_hz`, `period_ratio`, `degrees_cents`, `tie` (`lower`), `selection_id` |
+| `quantize_to_scale` | One input; same output kind | `root_frequency_hz`, `scale`, non-negative `tolerance_cents`, `selection_id` |
 | `set_frequency` | One input; same output kind | positive `frequency_hz`, non-null `selection_id` |
 | `set_amplitude` | One input; same output kind | non-negative `amplitude`, non-null `selection_id` |
+| `create_correspondence` | Two temporal source inputs from distinct analyses; `correspondence` | `correspondence_set_id`, `max_mean_frequency_difference_hz`, `max_duration_ratio` |
+| `create_region_match` | Two temporal source inputs and their correspondence node; `region_match` | `region_match_id`, `correspondence_set_id` |
+| `create_spectral_morph` | Two temporal source inputs and their persisted region-match node; `temporal` | `region_match_id`, finite `morph_amount` in `[0, 1]` |
 
 `selection_id` is an existing selection revision ID or `null`, where `null`
 means all elements. For a disabled unary transform of unchanged material kind,
@@ -249,8 +261,135 @@ resolved frame index and timestamp and verify they still match the immutable
 input; mismatches are errors, not an invitation to select a different frame.
 Freeze exposes the input frame's observation identities.
 
-Operations not listed above—including stretch, morph, automation and
-generators—are future kinds, not implied support in a 1.0 reader. A reader
+`create_correspondence` MUST be enabled and take two direct `source` node
+inputs for different analyses. Its output kind is `correspondence`; it does
+not modify either input analysis. `correspondence_set_id` is the ID of the
+persisted result in the top-level `correspondence_sets` registry. The mean
+frequency gate MUST be finite and non-negative. The duration-ratio gate MUST
+be finite and at least `1`.
+
+For each track with observations, compute arithmetic mean frequency,
+frequency range (`max - min`), and duration (`last_timestamp - first_timestamp`).
+Two tracks are admissible only when their mean-frequency difference is within
+`max_mean_frequency_difference_hz` and the larger duration divided by the
+smaller duration is within `max_duration_ratio`. Two zero-duration tracks
+have ratio `1`; one zero-duration and one non-zero-duration track are
+inadmissible. The deterministic Hungarian assignment maximizes admissible
+pair count and then minimizes the sum of these normalized costs:
+
+```text
+mean_cost = mean_frequency_difference / max_mean_frequency_difference_hz
+range_cost = abs(source_range - target_range) / max(source_range, target_range)
+duration_cost = (duration_ratio - 1) / (max_duration_ratio - 1)
+pair_cost = mean_cost + range_cost + duration_cost
+```
+
+When a mean-frequency gate is zero, admissible equal means have `mean_cost`
+zero. When the duration-ratio gate is one, admissible equal durations have
+`duration_cost` zero. If both frequency ranges are zero, `range_cost` is
+zero. Unmatched tracks are valid; inadmissible pairs MUST NOT be forced.
+
+### Persisted correspondence sets
+
+`correspondence_sets` is an optional top-level array whose default is empty.
+Each record contains:
+
+| Field | Requirement |
+| --- | --- |
+| `id` | Globally unique correspondence-set ID; MUST equal the ID referenced by its creating graph node. |
+| `correspondence.source_analysis_id` | Existing source analysis ID. |
+| `correspondence.target_analysis_id` | Existing analysis ID, different from the source analysis. |
+| `correspondence.matches` | Array of one-to-one track matches; unmatched tracks are omitted. |
+| `max_mean_frequency_difference_hz` | Finite, non-negative gate matching the graph operation. |
+| `max_duration_ratio` | Finite gate of at least `1`, matching the graph operation. |
+
+Each match contains `source_track_id`, `target_track_id`, and finite
+`confidence_score` in `[0, 1]`. Track IDs MUST exist in their respective
+analyses; a source or target track MUST NOT appear more than once in a set.
+Confidence is descriptive normalized-cost metadata, computed as
+`1 - pair_cost / 3`; it is not a probability or a claim that tracks are
+identical or musically equivalent. The set MUST reference the two analyses
+and gates of its `create_correspondence` graph node. Correspondence records
+are session data and do not require reanalysis.
+
+`create_region_match` MUST be enabled and take three inputs in order: direct
+source nodes for the source and target analyses, followed by the
+`create_correspondence` node for the referenced persisted set. The analyses
+and references MUST agree, and the set MUST exist in `correspondence_sets`.
+Its output kind is `region_match`; it does not modify either analysis or the
+correspondence set.
+
+`create_spectral_morph` MUST be enabled and take three inputs in order:
+different direct analysis source nodes, followed by the `create_region_match`
+node for the referenced persisted RegionMatch. The RegionMatch's ordered
+analysis IDs MUST match the morph's source nodes. Its output kind is
+`temporal`; evaluation materializes a new standalone Analysis, which can be
+added to the `analyses` array and used by a new `source` node.
+
+### Persisted region matches
+
+`region_matches` is an optional top-level array whose default is empty. Each
+record contains:
+
+| Field | Requirement |
+| --- | --- |
+| `id` | Globally unique region-match ID; MUST equal the ID referenced by its creating graph node. |
+| `source_analysis_id`, `target_analysis_id` | Distinct existing analyses matching the correspondence set. |
+| `correspondence_set_id` | Existing correspondence-set ID referenced by the graph operation. |
+| `track_correspondences` | Exact ordered track-pair references from the correspondence set; source and target track references MUST each be unique. |
+| `matched_track_count` | Number of track-pair references. |
+| `unmatched_source_track_count`, `unmatched_target_track_count` | Declared track count in that analysis minus matched-track count. |
+| `statistics` | Required region-match statistics described below. |
+
+`statistics.average_frequency_difference_hz` is the mean absolute difference
+between matched tracks' arithmetic mean frequencies.
+`statistics.average_duration_ratio` is the mean of each matched pair's
+larger-to-smaller track-duration ratio; two zero-duration tracks have ratio
+`1`. These averages MUST be `null` when there are no matched tracks and finite
+non-negative values otherwise (duration ratio at least `1`).
+`statistics.matched_duration_seconds` is the sum, over matched pairs, of the
+shorter track duration. `statistics.matched_observation_count` counts
+observations belonging to matched tracks in both analyses. With no matches,
+duration and observation count MUST both be zero. These measures are
+descriptive, not confidence scores.
+
+The region match MUST agree with its creating graph node and correspondence
+set, including analysis IDs, pair references and counts. Empty analyses and
+fully unmatched analyses are valid. Persisted region matches are relationship
+data: they do not contain or alter observations and do not require source
+audio or reanalysis. The implemented spectral morph operation consumes a
+persisted RegionMatch and uses its recorded track-pair references without
+recomputing correspondence.
+
+### Persisted spectral morph analyses
+
+Spectral Morphing does not introduce another relationship registry. Its output
+is a normal immutable analysis in `analyses`, with a `spivac.spectral_morph`
+backend and a `spectral_morph` parameter object recording source and target
+analysis IDs, RegionMatch ID, morph amount, and the alignment method.
+Observations and tracks receive new IDs; the source and target analyses remain
+unchanged. Endpoint results preserve the selected input's timing metadata;
+intermediate results use the source analysis timing metadata and sample rate.
+Both inputs MUST use the same amplitude convention.
+
+At `morph_amount` 0 or 1, the output copies the selected input's frame and
+observation data, replacing IDs. For intermediate values, matched tracks are
+aligned by normalized observation position and resampled linearly to the
+larger of the two observation counts. Frequency, amplitude, and timestamps
+are linearly interpolated. Unmatched tracks and untracked observations fade
+by their respective source or target weights. Intermediate phase values are
+`null`; phase is not interpolated. Output frame timestamps are the ordered
+union of input frame timestamps and interpolated timestamps, with equal
+timestamps sharing a frame. Sample indices are rounded from each timestamp
+at the source sample rate for intermediate results. Endpoints retain the
+selected input's sample indices and timing metadata.
+
+The resulting analysis uses the ordinary chunk encoding, save/load, and
+`verify_all()` integrity rules and does not require the source audio or
+reanalyzing either input.
+
+Operations not listed above—including automation and generators—are future
+kinds, not implied support in a 1.0 reader. A reader
 that does not understand a kind or version MUST NOT bypass it or replace it
 with silence.
 
