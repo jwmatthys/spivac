@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capabilities for the SPIVAC desktop workspace","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open"]}}
+{"default":{"identifier":"default","description":"Default capabilities for the SPIVAC desktop workspace","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-destroy","dialog:allow-open","dialog:allow-save","dialog:allow-message"]}}

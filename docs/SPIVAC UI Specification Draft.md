@@ -57,20 +57,17 @@ When hidden, the spectral canvas expands to fill the available space.
 
 The Material Browser contains persistent compositional materials.
 
-Examples:
+Every material is shown as a peer in one unified list. Do not group entries by
+analysis, region, frame, morph, or transformation type.
 
 ```text
-Bell.wav
- └ Analysis
-
+MATERIALS
+Bell Analysis
 Bell Attack
- └ Region
-
+Trombone Sustain
 Bell→Trombone Morph
-
-Extracted Frame 01
-
 Quantized Morph
+Extracted Frame 01
 ```
 
 Exactly one material is selected at a time.
@@ -84,29 +81,54 @@ The selected material determines:
 
 Internal objects such as graph nodes, correspondence sets, and evaluator caches are not shown.
 
-### Session Material Mapping
+### Unified Material List
 
-The browser is populated from the open session. User-facing groups map to
-persisted or evaluable session objects as follows:
+The browser is populated from every user-facing material in the open session.
+Use restrained type glyphs for identification without category headings,
+counts, folders, or provenance subtitles:
 
-| Browser group | Session object |
+| Material type | Glyph |
 | --- | --- |
-| Analyses | Persisted analysis records, excluding recognized derived-analysis backends |
-| Regions | Persisted `spivac.region_extraction` analyses and unmaterialized region-selection graph nodes |
-| Extracted Frames | Persisted frame materials, when frame materialization is supported |
-| Morph Materials | Persisted `spivac.spectral_morph` analyses |
-| Derived Materials | Other evaluable temporal/static transformation nodes |
+| Analysis | `∿` |
+| Region | `◇` |
+| Frame | `◈` |
+| Morph | `◆` |
+| Derived | `▣` |
 
-Freeze is an audition operation, not a material, and is not listed in the
-Material Browser. Internal IDs are used only to connect UI selections to
-session commands; they are not displayed as material names.
+Type, creation method, and provenance belong in the Inspector. Browser rows
+show the material name only. The empty state reads “No materials loaded. Open
+an audio file to begin, or open a saved workspace.” The desktop app makes
+**Open Audio** the primary first-run action; opening an audio file creates an
+unsaved workspace. The supported import format is WAV. **Save Workspace**
+saves the analyzed workspace as a `.spivac` session file when needed.
 
-The Phase 3 desktop bridge exposes these commands:
+No material-level creation timestamp exists in the current session catalog.
+The list therefore preserves serialized session order within each object
+collection: persisted analyses first, followed by graph-derived materials in
+node order. Freeze is transient and is not listed. Internal IDs remain hidden.
+
+The catalog provides type, creation method, source name, string provenance,
+duration, track count, and an optional observation count. Observation count
+may be absent until the selected material is evaluated. Provenance is a
+human-readable summary, not a fully structured lineage graph.
+
+Opening an existing saved workspace means selecting a `.spivac` session file. Opening
+audio means selecting a WAV file for analysis in a new unsaved workspace.
+Audio remains linked to its original file. Both actions require the SPIVAC
+desktop app; the browser-only preview cannot access local files. When an
+unsaved workspace is replaced or the desktop window closes, users can save,
+discard, or cancel.
+
+The session desktop bridge exposes the following commands:
 
 - `open_session`: open and validate a `.spivac` session, then return its material catalog.
+- `open_audio`: analyze a WAV file and create an unsaved, temporary workspace.
+- `save_session_as`: persist the active workspace to a user-selected `.spivac` file.
 - `reload_session`: reload the active session from disk and refresh its catalog.
 - `get_material_view`: evaluate a selected material and return display-ready observations.
 - `extract_region`: persist the selected region as a derived analysis, save the session, and return the refreshed catalog.
+- `apply_region_operation`: extract the selected rectangle into an evaluator input, apply a supported transformation, persist the graph revision, and return the refreshed catalog.
+- `freeze_material`: evaluate the frame nearest the playhead for a temporary frozen canvas overlay; it does not persist a material or provide audio audition.
 
 ---
 
@@ -332,7 +354,7 @@ Shift + Space
 
 Play selected material from its beginning.
 
-### Freeze Audition
+### Freeze
 
 Shortcut:
 
@@ -340,7 +362,8 @@ Shortcut:
 F
 ```
 
-Freeze and sustain the current spectral frame.
+Evaluate the frame nearest the playhead and display its observations as a
+temporary overlay on the canvas. Audio audition is not yet available.
 
 Purpose:
 
@@ -377,6 +400,10 @@ X
 When no region selection exists, creates a persistent material from the
 current frame.
 
+**Current limitation:** frame materialization is not implemented. The context
+menu item is disabled, and pressing `X` with no active region reports this
+limitation rather than creating a substitute material.
+
 Example:
 
 ```text
@@ -407,15 +434,33 @@ playhead. The region selection determines what Extract means.
 
 Right-click on the spectral canvas:
 
+With an active region:
+
 ```text
-Mark Frame            M
-Freeze                F
-Extract Region/Frame  X
-──────────────────────
 Extract Region
 ──────────────────────
-Play From Here
+Frequency Transform
+Quantize To Scale
+Harmonic Stretch
+──────────────────────
+Properties
+Clear Selection
 ```
+
+Without a region:
+
+```text
+Extract Frame         (unavailable)
+Mark Frame
+Freeze
+──────────────────────
+Properties
+```
+
+The context menu and Inspector expose the same region transformation actions.
+Region-only actions cannot be activated without a selection. `Properties`
+shows the Inspector. `Freeze` displays the evaluated frame as a temporary
+canvas overlay; sound audition remains unavailable.
 
 ---
 
@@ -447,6 +492,21 @@ Examples:
 Transformations operate on the currently selected material.
 
 Graph structures remain hidden.
+
+### Region Transform Dialogs
+
+Selecting a region transformation from either the context menu or Inspector
+opens a compact dialog. Apply evaluates and persists a new derived material
+through the existing backend evaluator; it does not implement transformation
+math in the frontend.
+
+- **Frequency Transform:** Additive, Multiplicative, or Exponential mode and an amount. Exponential mode uses a fixed 440 Hz (A4) pivot.
+- **Quantize To Scale:** Major, Natural Minor, Chromatic 12-TET, Pentatonic Major, or Pentatonic Minor; root note C through B. The root note is converted to its equal-tempered frequency at octave 4, and the backend uses a fixed 100-cent tolerance.
+- **Harmonic Stretch:** positive fundamental frequency and positive stretch ratio.
+
+Invalid numeric values are rejected in the dialog and backend failures are
+shown to the user. Successful operations refresh the Material Browser and
+select the resulting material.
 
 ---
 

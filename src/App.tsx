@@ -1,13 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
-import type { PointerEvent as ReactPointerEvent } from 'react'
-import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
+import { isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { message, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import {
+  applyRegionOperation,
   extractRegion,
+  freezeMaterial,
   getMaterialView,
+  openAudio,
   openSession,
   reloadSession,
+  saveSessionAs,
 } from './sessionApi'
-import type { MaterialSummary, MaterialView, SessionOverview } from './sessionApi'
+import type { MaterialCategory, MaterialSummary, MaterialView, RegionOperation, SessionOverview } from './sessionApi'
 import './App.css'
 
 type LayerKey =
@@ -37,6 +43,36 @@ type Track = {
   points: Array<{ timeSeconds: number; frequencyHz: number; amplitude: number }>
 }
 type HoveredTrack = { track: Track; x: number; y: number; frequencyHz: number }
+type TransformDialogId = 'frequency_transform' | 'quantize_to_scale' | 'harmonic_stretch'
+type OperationId =
+  | 'extract_region'
+  | 'frequency_transform'
+  | 'quantize_to_scale'
+  | 'harmonic_stretch'
+  | 'extract_frame'
+  | 'mark_frame'
+  | 'freeze'
+  | 'properties'
+  | 'clear_selection'
+type OperationDescriptor = {
+  id: OperationId
+  label: string
+  requiresSelection: boolean
+  available: boolean
+  handler: OperationHandler
+  unavailableReason?: string
+}
+type OperationHandler =
+  | 'extract_region'
+  | 'open_frequency_dialog'
+  | 'open_quantize_dialog'
+  | 'open_harmonic_stretch_dialog'
+  | 'extract_frame'
+  | 'mark_frame'
+  | 'freeze'
+  | 'show_properties'
+  | 'clear_selection'
+type ContextMenuState = { x: number; y: number; withRegion: boolean }
 
 const PLOT_LEFT = 85
 const PLOT_RIGHT = 980
@@ -83,16 +119,43 @@ const initialLayers: Record<LayerKey, boolean> = {
   validation: false,
   debugInformation: false,
 }
-const materialGroups: Array<{ label: string; category: MaterialSummary['category'] }> = [
-  { label: 'Analyses', category: 'analysis' },
-  { label: 'Regions', category: 'region' },
-  { label: 'Extracted Frames', category: 'frame' },
-  { label: 'Morph Materials', category: 'morph' },
-  { label: 'Derived Materials', category: 'derived' },
-]
 const referenceColors = ['#d6a86f', '#b4a1ed', '#77c9b0', '#db8e93']
 const noteNames = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B']
 const pitchGridFrequencies = [130.81, 164.81, 196, 261.63, 329.63, 392, 440, 523.25, 659.25, 783.99, 880, 1046.5]
+const quantizationToleranceCents = 100
+const exponentialPivotHz = 440
+const operationDescriptors: Record<OperationId, OperationDescriptor> = {
+  extract_region: { id: 'extract_region', label: 'Extract Region', requiresSelection: true, available: true, handler: 'extract_region' },
+  frequency_transform: { id: 'frequency_transform', label: 'Frequency Transform', requiresSelection: true, available: true, handler: 'open_frequency_dialog' },
+  quantize_to_scale: { id: 'quantize_to_scale', label: 'Quantize To Scale', requiresSelection: true, available: true, handler: 'open_quantize_dialog' },
+  harmonic_stretch: { id: 'harmonic_stretch', label: 'Harmonic Stretch', requiresSelection: true, available: true, handler: 'open_harmonic_stretch_dialog' },
+  extract_frame: {
+    id: 'extract_frame',
+    label: 'Extract Frame',
+    requiresSelection: false,
+    available: false,
+    handler: 'extract_frame',
+    unavailableReason: 'Frame materialization is not implemented.',
+  },
+  mark_frame: { id: 'mark_frame', label: 'Mark Frame', requiresSelection: false, available: true, handler: 'mark_frame' },
+  freeze: { id: 'freeze', label: 'Freeze', requiresSelection: false, available: true, handler: 'freeze' },
+  properties: { id: 'properties', label: 'Properties', requiresSelection: false, available: true, handler: 'show_properties' },
+  clear_selection: { id: 'clear_selection', label: 'Clear Selection', requiresSelection: true, available: true, handler: 'clear_selection' },
+}
+const regionContextGroups: OperationId[][] = [
+  ['extract_region'],
+  ['frequency_transform', 'quantize_to_scale', 'harmonic_stretch'],
+  ['properties', 'clear_selection'],
+]
+const noRegionContextGroups: OperationId[][] = [
+  ['extract_frame', 'mark_frame', 'freeze'],
+  ['properties'],
+]
+const inspectorRegionOperations: OperationId[] = [
+  'frequency_transform',
+  'quantize_to_scale',
+  'harmonic_stretch',
+]
 
 function frequencyToY(frequencyHz: number, minFrequencyHz: number, maxFrequencyHz: number) {
   const bounded = Math.max(minFrequencyHz, Math.min(maxFrequencyHz, frequencyHz))
@@ -202,7 +265,36 @@ function pitchName(frequencyHz: number) {
   return { name, cents }
 }
 
+function materialTypeLabel(category: MaterialCategory) {
+  switch (category) {
+    case 'analysis': return 'Analysis'
+    case 'region': return 'Region'
+    case 'frame': return 'Frame'
+    case 'morph': return 'Morph'
+    case 'derived': return 'Derived'
+  }
+}
+
+function materialGlyph(category: MaterialCategory) {
+  switch (category) {
+    case 'analysis': return '∿'
+    case 'region': return '◇'
+    case 'frame': return '◈'
+    case 'morph': return '◆'
+    case 'derived': return '▣'
+  }
+}
+
+function materialCreatedFrom(material: MaterialSummary) {
+  const lastProvenanceStep = material.provenance[material.provenance.length - 1]
+  const parents = lastProvenanceStep === material.creationMethod
+    ? material.provenance.slice(0, -1)
+    : material.provenance
+  return parents.length ? parents.join(', ') : material.sourceName
+}
+
 function App() {
+  const desktopAppAvailable = isTauri()
   const [overview, setOverview] = useState<SessionOverview | null>(null)
   const [activeId, setActiveId] = useState<string | null>(null)
   const [activeView, setActiveView] = useState<MaterialView | undefined>()
@@ -217,6 +309,17 @@ function App() {
   const [hoveredTrack, setHoveredTrack] = useState<HoveredTrack | null>(null)
   const [regionSelection, setRegionSelection] = useState<RegionSelection | null>(null)
   const [selectionPreview, setSelectionPreview] = useState<RegionSelection | null>(null)
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  const [transformDialog, setTransformDialog] = useState<TransformDialogId | null>(null)
+  const [frequencyMode, setFrequencyMode] = useState<'additive' | 'multiplicative' | 'exponential'>('additive')
+  const [frequencyAmount, setFrequencyAmount] = useState('0')
+  const [selectedScale, setSelectedScale] = useState<Extract<RegionOperation, { kind: 'quantize_to_scale' }>['scale']>('major')
+  const [rootNote, setRootNote] = useState('C')
+  const [fundamentalHz, setFundamentalHz] = useState('440')
+  const [stretchRatio, setStretchRatio] = useState('1')
+  const [dialogError, setDialogError] = useState('')
+  const [frozenView, setFrozenView] = useState<MaterialView | null>(null)
+  const [frozenAt, setFrozenAt] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const noticeTimeout = useRef<number | undefined>()
@@ -246,38 +349,149 @@ function App() {
     noticeTimeout.current = window.setTimeout(() => setNotice(''), 3500)
   }
 
-  async function loadMaterial(materialId: string, session = overview) {
+  async function loadMaterial(materialId: string, session = overview): Promise<boolean> {
     setActiveId(materialId)
     setActiveView(undefined)
     setReferenceIds((current) => current.filter((id) => id !== materialId))
     setHoveredTrack(null)
     setRegionSelection(null)
     setSelectionPreview(null)
+    setContextMenu(null)
+    setFrozenView(null)
+    setFrozenAt(null)
     selectionDrag.current = null
     const request = ++viewRequest.current
     const material = session?.materials.find((item) => item.id === materialId)
-    if (!material) return
+    if (!material) return false
     try {
       const view = await getMaterialView(materialId)
-      if (request === viewRequest.current) setActiveView(view)
+      if (request === viewRequest.current) {
+        setActiveView(view)
+        return true
+      }
     } catch (error) {
       if (request === viewRequest.current) announce(`Could not load material: ${String(error)}`)
     }
+    return false
   }
 
   async function chooseMaterial(materialId: string) {
     await loadMaterial(materialId)
   }
 
-  async function handleOpenSession() {
+  async function handleSaveSession(): Promise<boolean> {
+    if (!desktopAppAvailable || !overview) return false
+
     try {
+      const path = await saveDialog({
+        defaultPath: `${overview.sessionName}.spivac`,
+        filters: [{ name: 'SPIVAC Session', extensions: ['spivac'] }],
+      })
+      if (!path) return false
+      setBusy(true)
+      const session = await saveSessionAs(path)
+      setOverview(session)
+      announce(`Saved ${session.sessionName}.`)
+      return true
+    } catch (error) {
+      announce(`Could not save session: ${String(error)}`)
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function confirmWorkspaceReplacement(): Promise<boolean> {
+    if (!overview || overview.isSaved) return true
+    const choice = await message(
+      'This audio workspace has not been saved. Save it before opening another item?',
+      {
+        title: 'Unsaved workspace',
+        kind: 'warning',
+        buttons: { yes: 'Save', no: 'Discard', cancel: 'Cancel' },
+      },
+    )
+    if (choice === 'Save') return handleSaveSession()
+    return choice === 'Discard'
+  }
+
+  useEffect(() => {
+    if (!desktopAppAvailable || !overview || overview.isSaved) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        event.preventDefault()
+        try {
+          if (await confirmWorkspaceReplacement()) {
+            await getCurrentWindow().destroy()
+          }
+        } catch (error) {
+          announce(`Could not close the workspace: ${String(error)}`)
+        }
+      })
+      .then((listener) => {
+        if (disposed) listener()
+        else unlisten = listener
+      })
+      .catch((error: unknown) => {
+        if (!disposed) announce(`Could not enable the unsaved-workspace reminder: ${String(error)}`)
+      })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [desktopAppAvailable, overview])
+
+  async function handleOpenAudio() {
+    if (!desktopAppAvailable) {
+      announce('Opening audio files requires the SPIVAC desktop app. The browser preview cannot access local files.')
+      return
+    }
+
+    try {
+      if (!(await confirmWorkspaceReplacement())) return
+      const path = await openDialog({
+        multiple: false,
+        filters: [{ name: 'WAV Audio', extensions: ['wav'] }],
+      })
+      if (!path || Array.isArray(path)) return
+      setBusy(true)
       viewRequest.current += 1
+      const session = await openAudio(path)
+      setOverview(session)
+      setReferenceIds([])
+      setReferenceViews({})
+      setPlayhead(0)
+      if (session.materials[0]) {
+        await loadMaterial(session.materials[0].id, session)
+      } else {
+        setActiveId(null)
+        setActiveView(undefined)
+      }
+      announce(`Analyzed ${session.sessionName}. Save the workspace to keep it.`)
+    } catch (error) {
+      announce(`Could not open audio: ${String(error)}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleOpenSession() {
+    if (!desktopAppAvailable) {
+      announce('Opening sessions requires the SPIVAC desktop app. The browser preview cannot access local files.')
+      return
+    }
+
+    try {
+      if (!(await confirmWorkspaceReplacement())) return
       const path = await openDialog({
         multiple: false,
         filters: [{ name: 'SPIVAC Session', extensions: ['spivac'] }],
       })
       if (!path || Array.isArray(path)) return
       setBusy(true)
+      viewRequest.current += 1
       const session = await openSession(path)
       setOverview(session)
       setReferenceIds([])
@@ -380,6 +594,7 @@ function App() {
       setRegionSelection(
         selectionFromPoints(drag.start, point, timeStart, timeEnd, minFrequency, maxFrequency),
       )
+      setContextMenu(null)
       announce('Region selected. Press X to extract.')
     } else {
       setPlayhead(Math.max(0, Math.min(1, (point.x - PLOT_LEFT) / (PLOT_RIGHT - PLOT_LEFT))))
@@ -416,7 +631,8 @@ function App() {
       const result = await extractRegion(activeMaterial.id, regionSelection)
       setOverview(result.overview)
       setRegionSelection(null)
-      await loadMaterial(result.materialId, result.overview)
+      const loaded = await loadMaterial(result.materialId, result.overview)
+      if (!loaded) return
       const extracted = result.overview.materials.find((material) => material.id === result.materialId)
       announce(`Extracted ${extracted?.name ?? 'region'}.`)
     } catch (error) {
@@ -426,8 +642,149 @@ function App() {
     }
   }
 
+  function showContextMenu(event: ReactMouseEvent<HTMLDivElement>) {
+    event.preventDefault()
+    const withRegion = Boolean(regionSelection)
+    const menuHeight = withRegion ? 245 : 165
+    setContextMenu({
+      x: Math.max(8, Math.min(event.clientX, window.innerWidth - 232)),
+      y: Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8)),
+      withRegion,
+    })
+  }
+
+  function openTransformDialog(id: TransformDialogId) {
+    setDialogError('')
+    setTransformDialog(id)
+    setContextMenu(null)
+  }
+
+  async function freezeCurrentFrame() {
+    if (!activeMaterial || !activeView || busy) {
+      announce('Select a loaded material before freezing a frame.')
+      return
+    }
+    try {
+      setBusy(true)
+      const frozen = await freezeMaterial(activeMaterial.id, timeAtPlayhead)
+      setFrozenView(frozen)
+      setFrozenAt(timeAtPlayhead)
+      announce('Frame frozen on the canvas. Audio audition is not yet available.')
+    } catch (error) {
+      announce(`Could not freeze frame: ${String(error)}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function runOperation(id: OperationId) {
+    const operation = operationDescriptors[id]
+    setContextMenu(null)
+    if (!operation.available) {
+      announce(operation.unavailableReason ?? 'Operation not yet implemented.')
+      if (operation.handler === 'extract_frame') {
+        // TODO: Add frame materialization as described in MUSICAL_OPERATIONS.md.
+      }
+      return
+    }
+    if (operation.requiresSelection && !regionSelection) {
+      announce('Select a region before using this operation.')
+      return
+    }
+    switch (operation.handler) {
+      case 'extract_region':
+        void extractActiveSelection()
+        break
+      case 'open_frequency_dialog':
+        openTransformDialog('frequency_transform')
+        break
+      case 'open_quantize_dialog':
+        openTransformDialog('quantize_to_scale')
+        break
+      case 'open_harmonic_stretch_dialog':
+        openTransformDialog('harmonic_stretch')
+        break
+      case 'mark_frame':
+        setMarkers((current) => [
+          ...current,
+          { id: Date.now(), label: String.fromCharCode(65 + (current.length % 26)), position: playhead },
+        ])
+        announce('Marker added to the timeline.')
+        break
+      case 'freeze':
+        void freezeCurrentFrame()
+        break
+      case 'show_properties':
+        setInspectorVisible(true)
+        break
+      case 'clear_selection':
+        setRegionSelection(null)
+        setSelectionPreview(null)
+        announce('Region selection cleared.')
+        break
+      case 'extract_frame':
+        break
+    }
+  }
+
+  async function applyTransform() {
+    if (!activeMaterial || !regionSelection || !transformDialog || busy) return
+    let operation: RegionOperation
+    if (transformDialog === 'frequency_transform') {
+      const amount = Number(frequencyAmount)
+      if (!Number.isFinite(amount) || (frequencyMode !== 'additive' && amount <= 0)) {
+        setDialogError(frequencyMode === 'additive' ? 'Enter a finite frequency amount.' : 'Enter a value greater than zero.')
+        return
+      }
+      operation = { kind: 'frequency_transform', mode: frequencyMode, amount }
+    } else if (transformDialog === 'quantize_to_scale') {
+      const noteIndex = noteNames.indexOf(rootNote)
+      if (noteIndex < 0) {
+        setDialogError('Select a valid root note.')
+        return
+      }
+      operation = {
+        kind: 'quantize_to_scale',
+        scale: selectedScale,
+        rootFrequencyHz: 440 * 2 ** ((60 + noteIndex - 69) / 12),
+      }
+    } else {
+      const fundamental = Number(fundamentalHz)
+      const ratio = Number(stretchRatio)
+      if (!Number.isFinite(fundamental) || fundamental <= 0 || !Number.isFinite(ratio) || ratio <= 0) {
+        setDialogError('Fundamental and stretch ratio must be greater than zero.')
+        return
+      }
+      operation = { kind: 'harmonic_stretch', fundamentalHz: fundamental, stretchRatio: ratio }
+    }
+    try {
+      setBusy(true)
+      const result = await applyRegionOperation(activeMaterial.id, regionSelection, operation)
+      setOverview(result.overview)
+      setRegionSelection(null)
+      setTransformDialog(null)
+      const loaded = await loadMaterial(result.materialId, result.overview)
+      if (!loaded) return
+      const material = result.overview.materials.find((item) => item.id === result.materialId)
+      announce(`Created ${material?.name ?? operationDescriptors[transformDialog].label}.`)
+    } catch (error) {
+      setDialogError(`Operation failed: ${String(error)}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   function handleKeyDown(event: KeyboardEvent) {
     if (event.key === 'Escape') {
+      if (transformDialog) {
+        setTransformDialog(null)
+        setDialogError('')
+        return
+      }
+      if (contextMenu) {
+        setContextMenu(null)
+        return
+      }
       if (regionSelection || selectionDrag.current) {
         selectionDrag.current = null
         setSelectionPreview(null)
@@ -480,18 +837,12 @@ function App() {
       return
     }
     if (event.key.toLowerCase() === 'f' && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      announce('Freeze audition is not available yet.')
+      runOperation('freeze')
       return
     }
     if (event.key.toLowerCase() === 'x' && !event.metaKey && !event.ctrlKey && !event.altKey) {
       event.preventDefault()
-      if (regionSelection) {
-        void extractActiveSelection()
-      } else if (overview && !overview.frameExtractionSupported) {
-        announce('Frame extraction is not supported by the current backend.')
-      } else {
-        announce('Select a material before extracting a frame.')
-      }
+      runOperation(regionSelection ? 'extract_region' : 'extract_frame')
     }
   }
 
@@ -535,16 +886,40 @@ function App() {
           </div>
           <div className="brand-name">SPIVAC<span>STUDIO</span></div>
           <span className="topbar-divider" />
-          <span className="project-name">{overview?.sessionName ?? 'No session open'}</span>
-          <span className="preview-pill">{overview ? 'SESSION' : 'OFFLINE'}</span>
+          <span className="project-name">{overview?.sessionName ?? 'No workspace open'}</span>
+          <span className="preview-pill">
+            {overview
+              ? overview.isSaved ? 'SAVED' : 'UNSAVED'
+              : desktopAppAvailable ? 'READY' : 'BROWSER PREVIEW'}
+          </span>
         </div>
         <div className="topbar-actions">
-          <button className="toolbar-button" onClick={() => void handleOpenSession()} disabled={busy}>
-            Open Session
+          <button
+            className="toolbar-button primary-action"
+            onClick={() => void handleOpenAudio()}
+            disabled={busy || !desktopAppAvailable}
+            title={desktopAppAvailable ? 'Choose a WAV audio file to start a workspace' : 'Open audio in the SPIVAC desktop app'}
+          >
+            Open Audio
           </button>
-          <button className="toolbar-button" onClick={() => void handleRefresh()} disabled={!overview || busy}>
-            Refresh
+          <button
+            className="toolbar-button"
+            onClick={() => void handleOpenSession()}
+            disabled={busy || !desktopAppAvailable}
+            title={desktopAppAvailable ? 'Open an existing saved SPIVAC workspace' : 'Open workspaces in the SPIVAC desktop app'}
+          >
+            Open Workspace
           </button>
+          {overview && !overview.isSaved && (
+            <button className="toolbar-button" onClick={() => void handleSaveSession()} disabled={busy}>
+              Save Workspace
+            </button>
+          )}
+          {overview && (
+            <button className="toolbar-button" onClick={() => void handleRefresh()} disabled={busy}>
+              Refresh
+            </button>
+          )}
           <button
             className={`toolbar-button ${layersOpen ? 'is-active' : ''}`}
             onClick={() => setLayersOpen((open) => !open)}
@@ -597,66 +972,65 @@ function App() {
             <div><span className="eyebrow">WORKSPACE</span><h1>Materials</h1></div>
           </div>
           <div className="browser-scroll">
-            {materialGroups.map((group) => {
-              const groupMaterials = materials.filter((material) => material.category === group.category)
-              return (
-                <section className="material-group" key={group.category}>
-                  <div className="material-group-heading">
-                    <span>{group.label}</span><span className="item-count">{String(groupMaterials.length).padStart(2, '0')}</span>
+            <div className="material-list">
+              {materials.map((material) => {
+                const isActive = material.id === activeMaterial?.id
+                const isReference = referenceIds.includes(material.id) && !isActive
+                return (
+                  <div
+                    className={`material-row ${isActive ? 'is-selected' : ''} ${isReference ? 'is-reference' : ''}`}
+                    key={material.id}
+                  >
+                    <button
+                      className="material-select"
+                      onClick={() => void chooseMaterial(material.id)}
+                      aria-current={isActive ? 'true' : undefined}
+                      aria-label={`${materialTypeLabel(material.category)}: ${material.name}${isActive ? ', active material' : ''}`}
+                      title={`Set ${material.name} as active material`}
+                    >
+                      <span className={`material-symbol material-${material.category}`} aria-hidden="true">
+                        {materialGlyph(material.category)}
+                      </span>
+                      <span className="material-text">
+                        <span className="material-name">{material.name}</span>
+                      </span>
+                      {isActive && <span className="active-indicator" aria-label="Active material" />}
+                    </button>
+                    {!isActive && (
+                      <button
+                        className={`reference-button ${isReference ? 'is-on' : ''}`}
+                        onClick={() => void toggleReference(material.id)}
+                        aria-label={`${isReference ? 'Remove' : 'Add'} ${material.name} ${isReference ? 'reference overlay' : 'as reference overlay'}`}
+                        aria-pressed={isReference}
+                        title={isReference ? 'Hide reference overlay' : 'Show as reference overlay'}
+                      >
+                        <span aria-hidden="true">{isReference ? '◉' : '○'}</span>
+                      </button>
+                    )}
                   </div>
-                  <div className="material-list">
-                    {groupMaterials.map((material) => {
-                      const isActive = material.id === activeMaterial?.id
-                      const isReference = referenceIds.includes(material.id) && !isActive
-                      return (
-                        <div
-                          className={`material-row ${isActive ? 'is-selected' : ''} ${isReference ? 'is-reference' : ''}`}
-                          key={material.id}
-                        >
-                          <button
-                            className="material-select"
-                            onClick={() => void chooseMaterial(material.id)}
-                            aria-current={isActive ? 'true' : undefined}
-                            title={`Set ${material.name} as active material`}
-                          >
-                            <span className={`material-symbol material-${material.category}`} aria-hidden="true">
-                              {material.category === 'analysis' ? '∿' : material.category === 'region' ? '⌗' : material.category === 'frame' ? '◇' : material.category === 'morph' ? '⇄' : '⌁'}
-                            </span>
-                            <span className="material-text">
-                              <span className="material-name">{material.name}</span>
-                              <span className="material-source">{material.sourceName} · {material.creationMethod}</span>
-                            </span>
-                            {isActive && <span className="active-indicator" aria-label="Active material" />}
-                          </button>
-                          {!isActive && (
-                            <button
-                              className={`reference-button ${isReference ? 'is-on' : ''}`}
-                              onClick={() => void toggleReference(material.id)}
-                              aria-label={`${isReference ? 'Remove' : 'Add'} ${material.name} ${isReference ? 'reference overlay' : 'as reference overlay'}`}
-                              aria-pressed={isReference}
-                              title={isReference ? 'Hide reference overlay' : 'Show as reference overlay'}
-                            >
-                              <span aria-hidden="true">{isReference ? '◉' : '○'}</span>
-                            </button>
-                          )}
-                        </div>
-                      )
-                    })}
-                    {!groupMaterials.length && overview && <p className="empty-note">No {group.label.toLowerCase()} in this session.</p>}
-                  </div>
-                </section>
-              )
-            })}
-            {!overview && (
-              <div className="session-empty">
-                <p>Open a SPIVAC session to browse analyses and derived materials.</p>
-                <button className="toolbar-button" onClick={() => void handleOpenSession()} disabled={busy}>Open Session</button>
-              </div>
-            )}
+                )
+              })}
+              {!materials.length && (
+                <div className="material-empty">
+                  <p>No materials loaded.</p>
+                  <span>
+                    {desktopAppAvailable
+                      ? 'Open an audio file to begin, or open an existing session.'
+                      : 'Launch the SPIVAC desktop app to open local audio or session files.'}
+                  </span>
+                </div>
+              )}
+            </div>
           </div>
           <div className="browser-footer">
             <span className="preview-dot" />
-            <span>{overview ? overview.path : 'Session-backed materials only'}</span>
+            <span>
+              {overview
+                ? overview.path
+                : desktopAppAvailable
+                  ? 'Open audio or a saved workspace to begin'
+                  : 'Local files require the desktop app'}
+            </span>
           </div>
         </aside>
 
@@ -666,7 +1040,6 @@ function App() {
               <div className="canvas-title">
                 <span className="canvas-live-dot" />
                 <span className="canvas-material-name">{activeMaterial?.name ?? 'Spectral Canvas'}</span>
-                {activeMaterial && <span className="canvas-kind">{activeMaterial.category}</span>}
               </div>
               <div className="canvas-tools">
                 <span className="canvas-time">{activeView ? `${timeAtPlayhead.toFixed(2)} ` : '-- '}<span>s</span></span>
@@ -682,7 +1055,7 @@ function App() {
                 </button>
               </div>
             </div>
-            <div className="canvas-plot">
+            <div className="canvas-plot" onContextMenu={showContextMenu}>
               {activeView ? (
                 <svg
                   className="spectral-svg"
@@ -780,6 +1153,12 @@ function App() {
                           cx={PLOT_LEFT + ((frame.timeSeconds - timeStart) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)}
                           cy={frequencyToY(observation.frequencyHz, minFrequency, maxFrequency)} r="2.5" />
                       )))}
+                    {layers.frozenMaterials && frozenView && frozenAt !== null && frozenView.frames.flatMap((frame) =>
+                      frame.observations.map((observation, index) => (
+                        <circle key={`frozen-${frame.timeSeconds}-${index}`} className="frozen-observation"
+                          cx={PLOT_LEFT + ((frozenAt - timeStart) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)}
+                          cy={frequencyToY(observation.frequencyHz, minFrequency, maxFrequency)} r="4" />
+                      )))}
                     {selectedGeometry && (
                       <rect className="region-selection" x={selectedGeometry.x} y={selectedGeometry.y}
                         width={selectedGeometry.width} height={selectedGeometry.height} pointerEvents="none" />
@@ -807,7 +1186,13 @@ function App() {
               ) : (
                 <div className="canvas-empty">
                   <span className="eyebrow">SPECTRAL CANVAS</span>
-                  <p>{overview ? 'Select an analysis or material to view its evaluated spectrum.' : 'Open a SPIVAC session to view real spectral materials.'}</p>
+                  <p>
+                    {overview
+                      ? 'Select an analysis or material to view its evaluated spectrum.'
+                      : desktopAppAvailable
+                        ? 'Open an audio file to begin, or open an existing session.'
+                        : 'The browser preview cannot open local files. Use the SPIVAC desktop app.'}
+                  </p>
                 </div>
               )}
             </div>
@@ -840,10 +1225,11 @@ function App() {
             <div className="inspector-content">
               {activeMaterial ? (
                 <>
-                  <div className="inspector-material-icon">{activeMaterial.category === 'morph' ? '⇄' : activeMaterial.category === 'frame' ? '◇' : '∿'}</div>
-                  <span className="inspector-type">{activeMaterial.category}</span>
+                  <div className={`inspector-material-icon material-${activeMaterial.category}`}>
+                    {materialGlyph(activeMaterial.category)}
+                  </div>
+                  <span className="eyebrow">SELECTED MATERIAL</span>
                   <h3>{activeMaterial.name}</h3>
-                  <p className="inspector-source">{activeMaterial.sourceName}</p>
                   {regionSelection && (
                     <>
                       <div className="inspector-divider" />
@@ -855,25 +1241,38 @@ function App() {
                         <MetadataRow label="Max Frequency" value={`${regionSelection.maxFrequencyHz.toFixed(1)} Hz`} />
                         <MetadataRow label="Tracks Intersecting" value="Not available" />
                         <MetadataRow label="Observations Intersecting" value="Not available" />
+                        <div className="available-operations">
+                          <span className="eyebrow">AVAILABLE OPERATIONS</span>
+                          {inspectorRegionOperations.map((id) => {
+                            const operation = operationDescriptors[id]
+                            return (
+                              <button key={id} className="inspector-operation-button"
+                                disabled={busy || !operation.available}
+                                onClick={() => runOperation(id)}>
+                                {operation.label}<span aria-hidden="true">›</span>
+                              </button>
+                            )
+                          })}
+                        </div>
                       </div>
                     </>
                   )}
                   <div className="inspector-divider" />
                   <div className="metadata-section">
-                    <span className="eyebrow">MATERIAL</span>
-                    <MetadataRow label="Type" value={activeMaterial.category} />
-                    <MetadataRow label="Source" value={activeMaterial.sourceName} />
+                    <span className="eyebrow">MATERIAL DETAILS</span>
+                    <MetadataRow label="Type" value={materialTypeLabel(activeMaterial.category)} />
+                    <MetadataRow label="Creation Method" value={activeMaterial.creationMethod} />
+                    <MetadataRow label="Created From" value={materialCreatedFrom(activeMaterial)} />
                     <MetadataRow label="Duration" value={`${(activeView?.durationSeconds ?? activeMaterial.durationSeconds).toFixed(2)} s`} />
-                    <MetadataRow label="Tracks" value={String(activeView?.trackCount ?? activeMaterial.trackCount)} />
-                    <MetadataRow label="Observations" value={activeView ? String(activeView.observationCount) : activeMaterial.observationCount === null ? 'Load to evaluate' : String(activeMaterial.observationCount)} />
-                    <MetadataRow label="Created by" value={activeMaterial.creationMethod} />
+                    <MetadataRow label="Track Count" value={String(activeView?.trackCount ?? activeMaterial.trackCount)} />
+                    <MetadataRow label="Observation Count" value={activeView ? String(activeView.observationCount) : activeMaterial.observationCount === null ? 'Load to evaluate' : String(activeMaterial.observationCount)} />
                   </div>
                   <div className="inspector-divider" />
                   <div className="metadata-section">
-                    <span className="eyebrow">PROVENANCE</span>
-                    {activeMaterial.provenance.map((step, index) => (
+                    <span className="eyebrow">PROVENANCE CHAIN</span>
+                    {activeMaterial.provenance.length ? activeMaterial.provenance.map((step, index) => (
                       <div className="provenance-step" key={`${step}-${index}`}>{step}</div>
-                    ))}
+                    )) : <p className="empty-note">No provenance available.</p>}
                   </div>
                   <div className="inspector-divider" />
                   <div className="metadata-section">
@@ -889,7 +1288,11 @@ function App() {
               ) : (
                 <div className="session-empty inspector-empty">
                   <span className="eyebrow">NO MATERIAL SELECTED</span>
-                  <p>Open a session and select a material to inspect its metadata.</p>
+                  <p>
+                    {desktopAppAvailable
+                      ? 'Open audio or an existing session, then select a material to inspect its metadata.'
+                      : 'Open audio or an existing session in the SPIVAC desktop app to inspect material metadata.'}
+                  </p>
                 </div>
               )}
             </div>
@@ -897,10 +1300,142 @@ function App() {
         )}
       </div>
 
+      {contextMenu && (
+        <div className="operation-menu-backdrop" onMouseDown={() => setContextMenu(null)}
+          onContextMenu={(event) => event.preventDefault()}>
+          <div className="operation-context-menu" role="menu" aria-label="Material operations"
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            onMouseDown={(event) => event.stopPropagation()}>
+            {(contextMenu.withRegion ? regionContextGroups : noRegionContextGroups).map((group, groupIndex) => (
+              <div className="operation-menu-group" key={groupIndex}>
+                {groupIndex > 0 && <div className="operation-menu-separator" />}
+                {group.map((id) => {
+                  const operation = operationDescriptors[id]
+                  const disabled = busy || (!activeMaterial && id !== 'properties') || !operation.available ||
+                    (operation.requiresSelection && !contextMenu.withRegion)
+                  return (
+                    <button key={id} className="operation-menu-item" role="menuitem"
+                      disabled={disabled}
+                      title={operation.unavailableReason}
+                      onClick={() => runOperation(id)}>
+                      {operation.label}
+                      {!operation.available && <span className="operation-unavailable">Unavailable</span>}
+                    </button>
+                  )
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {transformDialog && (
+        <div className="transform-dialog-backdrop" onMouseDown={(event) => {
+          if (event.currentTarget === event.target) {
+            setTransformDialog(null)
+            setDialogError('')
+          }
+        }}>
+          <section className="transform-dialog" role="dialog" aria-modal="true"
+            aria-labelledby="transform-dialog-title">
+            <header className="transform-dialog-header">
+              <div>
+                <span className="eyebrow">REGION OPERATION</span>
+                <h2 id="transform-dialog-title">{operationDescriptors[transformDialog].label}</h2>
+              </div>
+              <button className="small-icon-button" aria-label="Close dialog"
+                onClick={() => {
+                  setTransformDialog(null)
+                  setDialogError('')
+                }}>×</button>
+            </header>
+            <div className="transform-dialog-content">
+              {transformDialog === 'frequency_transform' && (
+                <>
+                  <fieldset className="transform-fieldset">
+                    <legend>Mode</legend>
+                    {(['additive', 'multiplicative', 'exponential'] as const).map((mode) => (
+                      <label key={mode} className="transform-radio">
+                        <input type="radio" name="frequency-mode" value={mode}
+                          checked={frequencyMode === mode} onChange={() => setFrequencyMode(mode)} />
+                        <span>{mode[0].toUpperCase() + mode.slice(1)}</span>
+                      </label>
+                    ))}
+                  </fieldset>
+                  <label className="transform-field">
+                    <span>{frequencyMode === 'additive' ? 'Amount (Hz)' : frequencyMode === 'multiplicative' ? 'Ratio' : 'Exponent'}</span>
+                    <input type="number" step="any" value={frequencyAmount}
+                      onChange={(event) => setFrequencyAmount(event.target.value)} />
+                  </label>
+                  {frequencyMode === 'exponential' && (
+                    <p className="transform-help">Exponential pivot is {exponentialPivotHz} Hz (A4).</p>
+                  )}
+                </>
+              )}
+              {transformDialog === 'quantize_to_scale' && (
+                <>
+                  <label className="transform-field">
+                    <span>Scale</span>
+                    <select value={selectedScale} onChange={(event) => setSelectedScale(event.target.value as typeof selectedScale)}>
+                      <option value="major">Major</option>
+                      <option value="natural_minor">Natural Minor</option>
+                      <option value="chromatic_12_tet">Chromatic</option>
+                      <option value="pentatonic_major">Pentatonic Major</option>
+                      <option value="pentatonic_minor">Pentatonic Minor</option>
+                    </select>
+                  </label>
+                  <label className="transform-field">
+                    <span>Root</span>
+                    <select value={rootNote} onChange={(event) => setRootNote(event.target.value)}>
+                      {noteNames.map((note) => <option value={note} key={note}>{note}</option>)}
+                    </select>
+                  </label>
+                  <p className="transform-help">Quantization tolerance: {quantizationToleranceCents} cents.</p>
+                </>
+              )}
+              {transformDialog === 'harmonic_stretch' && (
+                <>
+                  <label className="transform-field">
+                    <span>Fundamental (Hz)</span>
+                    <input type="number" min="0" step="any" value={fundamentalHz}
+                      onChange={(event) => setFundamentalHz(event.target.value)} />
+                  </label>
+                  <label className="transform-field">
+                    <span>Stretch Ratio</span>
+                    <input type="number" min="0" step="any" value={stretchRatio}
+                      onChange={(event) => setStretchRatio(event.target.value)} />
+                  </label>
+                </>
+              )}
+              {dialogError && <p className="transform-error" role="alert">{dialogError}</p>}
+            </div>
+            <footer className="transform-dialog-footer">
+              <button className="toolbar-button" onClick={() => {
+                setTransformDialog(null)
+                setDialogError('')
+              }}>Cancel</button>
+              <button className="transform-apply-button" disabled={busy} onClick={() => void applyTransform()}>
+                {busy ? 'Applying…' : 'Apply'}
+              </button>
+            </footer>
+          </section>
+        </div>
+      )}
+
       <footer className="statusbar">
         <div className="status-left">
-          <span className="status-indicator" /><span>{overview ? 'Session workspace' : 'No session open'}</span>
-          <span className="status-dot">·</span><span>{busy ? 'Working…' : overview ? 'Session data loaded' : 'Open a session to begin'}</span>
+          <span className="status-indicator" />
+          <span>{overview ? overview.isSaved ? 'Session workspace' : 'Unsaved workspace' : 'No workspace open'}</span>
+          <span className="status-dot">·</span>
+          <span>
+            {busy
+              ? 'Working…'
+              : overview
+                ? overview.isSaved ? 'Session data loaded' : 'Unsaved workspace · save to keep it'
+                : desktopAppAvailable
+                  ? 'Open audio to begin'
+                  : 'Use the SPIVAC desktop app to open audio'}
+          </span>
         </div>
         <div className="keyboard-hints">
           <span><kbd>Space</kbd> Play</span><span><kbd>F</kbd> Freeze</span><span><kbd>M</kbd> Mark</span>

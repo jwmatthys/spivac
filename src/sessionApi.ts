@@ -17,6 +17,7 @@ export type MaterialSummary = {
 export type SessionOverview = {
   sessionName: string
   path: string
+  isSaved: boolean
   materials: MaterialSummary[]
   frameExtractionSupported: boolean
 }
@@ -48,8 +49,31 @@ export type ExtractionResult = {
   materialId: string
 }
 
+export type RegionOperation =
+  | {
+      kind: 'frequency_transform'
+      mode: 'additive' | 'multiplicative' | 'exponential'
+      amount: number
+    }
+  | {
+      kind: 'quantize_to_scale'
+      scale: 'chromatic_12_tet' | 'major' | 'natural_minor' | 'pentatonic_major' | 'pentatonic_minor'
+      rootFrequencyHz: number
+    }
+  | {
+      kind: 'harmonic_stretch'
+      fundamentalHz: number
+      stretchRatio: number
+    }
+
 export const openSession = (path: string) =>
   invoke<SessionOverview>('open_session', { path })
+
+export const openAudio = (path: string) =>
+  invoke<SessionOverview>('open_audio', { path })
+
+export const saveSessionAs = (path: string) =>
+  invoke<SessionOverview>('save_session_as', { path })
 
 export const reloadSession = () =>
   invoke<SessionOverview>('reload_session')
@@ -70,3 +94,22 @@ export const extractRegion = (
     materialId,
     ...bounds,
   })
+
+export const applyRegionOperation = (
+  materialId: string,
+  selection: {
+    timeStartSeconds: number
+    timeEndSeconds: number
+    minFrequencyHz: number
+    maxFrequencyHz: number
+  },
+  operation: RegionOperation,
+) =>
+  invoke<ExtractionResult>('apply_region_operation', {
+    materialId,
+    selection,
+    operation,
+  })
+
+export const freezeMaterial = (materialId: string, requestedSeconds: number) =>
+  invoke<MaterialView>('freeze_material', { materialId, requestedSeconds })

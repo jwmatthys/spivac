@@ -1,22 +1,35 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use spivac::analysis::AnalysisStore;
+use spivac::analysis_engine::{
+    convert_to_persistable_analysis, detect_peaks, load_wav, track_peaks,
+    AnalysisConversionParameters, AnalysisEngine, AnalysisParameters as EngineAnalysisParameters,
+    PeakDetectionParameters, TrackingParameters, WindowFunction,
+};
 use spivac::domain::{
-    Analysis, AnalysisId, Command, CommandId, Extensions, MaterialKind, NodeId, ProjectRevisionId,
-    Session, SourceId, Transformation, TransformationNode, WorkspaceRevisionId,
+    Analysis, AnalysisId, AudioSource, Branch, BranchId, Command, CommandId, ComparisonSlots,
+    Extensions, FormatVersion, FreezeResolution, FrequencyTransformMode, History, LayerId,
+    LayerRevision, LayerRevisionId, MaterialKind, NodeId, PlaybackMode, PlaybackState,
+    ProjectRevision, ProjectRevisionId, QuantizationScale, Session, SessionId, SessionMetadata,
+    SourceId, SourceLocation, Transformation, TransformationNode, WorkspaceRevision,
+    WorkspaceRevisionId,
 };
 use spivac::evaluation::{ComputedView, Evaluator};
 use spivac::session::{save, ArchiveAssets, AssetSource, LoadedSession, SessionError, Validate};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::State;
+use tempfile::TempDir;
 
 #[derive(Default)]
 pub struct UiState(Mutex<Option<OpenSession>>);
 
 struct OpenSession {
     path: PathBuf,
+    temporary_directory: Option<TempDir>,
     loaded: LoadedSession,
 }
 
@@ -25,6 +38,7 @@ struct OpenSession {
 pub struct SessionOverview {
     pub session_name: String,
     pub path: String,
+    pub is_saved: bool,
     pub materials: Vec<MaterialSummary>,
     pub frame_extraction_supported: bool,
 }
@@ -78,13 +92,81 @@ pub struct ExtractionResult {
     pub material_id: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionBounds {
+    pub time_start_seconds: f64,
+    pub time_end_seconds: f64,
+    pub min_frequency_hz: f64,
+    pub max_frequency_hz: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RegionOperation {
+    FrequencyTransform {
+        mode: RegionFrequencyMode,
+        amount: f64,
+    },
+    QuantizeToScale {
+        scale: QuantizationScale,
+        root_frequency_hz: f64,
+    },
+    HarmonicStretch {
+        fundamental_hz: f64,
+        stretch_ratio: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionFrequencyMode {
+    Additive,
+    Multiplicative,
+    Exponential,
+}
+
 #[tauri::command]
 pub fn open_session(path: String, state: State<'_, UiState>) -> Result<SessionOverview, String> {
     let path = PathBuf::from(path);
     let loaded = LoadedSession::open(&path).map_err(display_error)?;
-    let overview = session_overview(&loaded, &path).map_err(display_error)?;
-    *state.0.lock().map_err(display_error)? = Some(OpenSession { path, loaded });
+    let overview = session_overview(&loaded, &path, true).map_err(display_error)?;
+    *state.0.lock().map_err(display_error)? = Some(OpenSession {
+        path,
+        temporary_directory: None,
+        loaded,
+    });
     Ok(overview)
+}
+
+#[tauri::command]
+pub async fn open_audio(
+    path: String,
+    state: State<'_, UiState>,
+) -> Result<SessionOverview, String> {
+    let audio_path = PathBuf::from(path);
+    let (temporary_directory, session_path, loaded, overview) =
+        tauri::async_runtime::spawn_blocking(move || create_audio_workspace(&audio_path))
+            .await
+            .map_err(display_error)??;
+    *state.0.lock().map_err(display_error)? = Some(OpenSession {
+        path: session_path,
+        temporary_directory: Some(temporary_directory),
+        loaded,
+    });
+    Ok(overview)
+}
+
+#[tauri::command]
+pub fn save_session_as(path: String, state: State<'_, UiState>) -> Result<SessionOverview, String> {
+    let path = session_file_path(PathBuf::from(path))?;
+    let mut guard = state.0.lock().map_err(display_error)?;
+    let open = guard.as_mut().ok_or("no session is open")?;
+    save_open_session_as(open, path)
 }
 
 #[tauri::command]
@@ -92,7 +174,8 @@ pub fn reload_session(state: State<'_, UiState>) -> Result<SessionOverview, Stri
     let mut guard = state.0.lock().map_err(display_error)?;
     let open = guard.as_mut().ok_or("no session is open")?;
     let loaded = LoadedSession::open(&open.path).map_err(display_error)?;
-    let overview = session_overview(&loaded, &open.path).map_err(display_error)?;
+    let overview = session_overview(&loaded, &open.path, open.temporary_directory.is_none())
+        .map_err(display_error)?;
     open.loaded = loaded;
     Ok(overview)
 }
@@ -107,6 +190,71 @@ pub fn get_material_view(
     let mut session = open.loaded.session.clone();
     let target = resolve_material_node(&mut session, &material_id).map_err(display_error)?;
     evaluate_material(&open.loaded, &session, &target).map_err(display_error)
+}
+
+#[tauri::command]
+pub fn apply_region_operation(
+    material_id: String,
+    selection: RegionBounds,
+    operation: RegionOperation,
+    state: State<'_, UiState>,
+) -> Result<ExtractionResult, String> {
+    let mut guard = state.0.lock().map_err(display_error)?;
+    let open = guard.as_mut().ok_or("no session is open")?;
+    apply_region_operation_to_session(open, &material_id, selection, operation)
+}
+
+#[tauri::command]
+pub fn freeze_material(
+    material_id: String,
+    requested_seconds: f64,
+    state: State<'_, UiState>,
+) -> Result<MaterialView, String> {
+    if !requested_seconds.is_finite() || requested_seconds < 0.0 {
+        return Err("freeze time must be finite and non-negative".into());
+    }
+    let guard = state.0.lock().map_err(display_error)?;
+    let open = guard.as_ref().ok_or("no session is open")?;
+    let mut session = open.loaded.session.clone();
+    let input_node = resolve_material_node(&mut session, &material_id).map_err(display_error)?;
+    let stores = analysis_stores(&open.loaded, &session).map_err(display_error)?;
+    let frame = {
+        let mut evaluator = Evaluator::new(&session, stores).map_err(display_error)?;
+        evaluator
+            .evaluate(&input_node)
+            .map_err(display_error)?
+            .frames
+            .iter()
+            .min_by(|left, right| {
+                (left.timestamp_seconds - requested_seconds)
+                    .abs()
+                    .total_cmp(&(right.timestamp_seconds - requested_seconds).abs())
+                    .then_with(|| left.timestamp_seconds.total_cmp(&right.timestamp_seconds))
+                    .then_with(|| left.frame_index.cmp(&right.frame_index))
+            })
+            .map(|frame| (frame.frame_index, frame.timestamp_seconds))
+            .ok_or_else(|| "cannot freeze a material with no frames".to_owned())?
+    };
+    let freeze_node_id = NodeId::generate();
+    session.nodes.push(TransformationNode {
+        id: freeze_node_id.clone(),
+        kind_version: 1,
+        inputs: vec![input_node],
+        enabled: true,
+        output_kind: MaterialKind::Static,
+        operation: Transformation::Freeze {
+            requested_seconds,
+            resolved_frame_index: frame.0,
+            resolved_seconds: frame.1,
+            resolution: FreezeResolution::NearestEarlierOnTie,
+            extensions: Extensions::new(),
+        },
+        extensions: Extensions::new(),
+    });
+    let stores = analysis_stores(&open.loaded, &session).map_err(display_error)?;
+    let mut evaluator = Evaluator::new(&session, stores).map_err(display_error)?;
+    let view = evaluator.evaluate(&freeze_node_id).map_err(display_error)?;
+    Ok(adapt_view(&view))
 }
 
 #[tauri::command]
@@ -217,7 +365,8 @@ fn extract_region_from_open_session(
     save(&open.path, &session, &combined_assets).map_err(display_error)?;
 
     let loaded = LoadedSession::open(&open.path).map_err(display_error)?;
-    let overview = session_overview(&loaded, &open.path).map_err(display_error)?;
+    let overview = session_overview(&loaded, &open.path, open.temporary_directory.is_none())
+        .map_err(display_error)?;
     open.loaded = loaded;
 
     Ok(ExtractionResult {
@@ -226,11 +375,374 @@ fn extract_region_from_open_session(
     })
 }
 
+fn apply_region_operation_to_session(
+    open: &mut OpenSession,
+    material_id: &str,
+    selection: RegionBounds,
+    requested_operation: RegionOperation,
+) -> Result<ExtractionResult, String> {
+    let mut session = open.loaded.session.clone();
+    let input_node = resolve_material_node(&mut session, material_id).map_err(display_error)?;
+    let region_node_id = NodeId::generate();
+    session.nodes.push(TransformationNode {
+        id: region_node_id.clone(),
+        kind_version: 1,
+        inputs: vec![input_node],
+        enabled: true,
+        output_kind: MaterialKind::Temporal,
+        operation: Transformation::ExtractRegion {
+            time_start_seconds: selection.time_start_seconds,
+            time_end_seconds: selection.time_end_seconds,
+            min_frequency_hz: selection.min_frequency_hz,
+            max_frequency_hz: selection.max_frequency_hz,
+            extensions: Extensions::new(),
+        },
+        extensions: Extensions::new(),
+    });
+
+    let (operation, operation_name, command_kind) = match requested_operation {
+        RegionOperation::FrequencyTransform { mode, amount } => {
+            let mode = match mode {
+                RegionFrequencyMode::Additive => {
+                    FrequencyTransformMode::Additive { delta_hz: amount }
+                }
+                RegionFrequencyMode::Multiplicative => {
+                    FrequencyTransformMode::Multiplicative { ratio: amount }
+                }
+                RegionFrequencyMode::Exponential => FrequencyTransformMode::Exponential {
+                    exponent: amount,
+                    pivot_hz: 440.0,
+                },
+            };
+            (
+                Transformation::FrequencyTransform {
+                    mode,
+                    selection_id: None,
+                    extensions: Extensions::new(),
+                },
+                "Frequency Transform",
+                "frequency_transform",
+            )
+        }
+        RegionOperation::QuantizeToScale {
+            scale,
+            root_frequency_hz,
+        } => (
+            Transformation::QuantizeToScale {
+                root_frequency_hz,
+                scale,
+                tolerance_cents: 100.0,
+                selection_id: None,
+                extensions: Extensions::new(),
+            },
+            "Quantize To Scale",
+            "quantize_to_scale",
+        ),
+        RegionOperation::HarmonicStretch {
+            fundamental_hz,
+            stretch_ratio,
+        } => (
+            Transformation::HarmonicStretch {
+                fundamental_hz,
+                ratio: stretch_ratio,
+                selection_id: None,
+                extensions: Extensions::new(),
+            },
+            "Harmonic Stretch",
+            "harmonic_stretch",
+        ),
+    };
+
+    let operation_node_id = NodeId::generate();
+    session.nodes.push(TransformationNode {
+        id: operation_node_id.clone(),
+        kind_version: 1,
+        inputs: vec![region_node_id],
+        enabled: true,
+        output_kind: MaterialKind::Temporal,
+        operation,
+        extensions: Extensions::new(),
+    });
+    let stores = analysis_stores(&open.loaded, &session).map_err(display_error)?;
+    let mut evaluator = Evaluator::new(&session, stores).map_err(display_error)?;
+    evaluator
+        .evaluate(&operation_node_id)
+        .map_err(display_error)?;
+    drop(evaluator);
+
+    let now = chrono::Utc::now().fixed_offset();
+    session.session.modified_at = now;
+    advance_workspace_revision(
+        &mut session,
+        command_kind,
+        format!("Apply {operation_name}"),
+        now,
+        |_| {},
+    )
+    .map_err(display_error)?;
+    session.validate().map_err(display_error)?;
+    save(&open.path, &session, &open.loaded.assets()).map_err(display_error)?;
+
+    let loaded = LoadedSession::open(&open.path).map_err(display_error)?;
+    let overview = session_overview(&loaded, &open.path, open.temporary_directory.is_none())
+        .map_err(display_error)?;
+    open.loaded = loaded;
+    Ok(ExtractionResult {
+        overview,
+        material_id: format!("node:{operation_node_id}"),
+    })
+}
+
 fn display_error(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn session_overview(loaded: &LoadedSession, path: &Path) -> Result<SessionOverview, SessionError> {
+fn save_open_session_as(open: &mut OpenSession, path: PathBuf) -> Result<SessionOverview, String> {
+    save(&path, &open.loaded.session, &open.loaded.assets()).map_err(display_error)?;
+    let loaded = LoadedSession::open(&path).map_err(display_error)?;
+    let overview = session_overview(&loaded, &path, true).map_err(display_error)?;
+    open.path = path;
+    open.temporary_directory = None;
+    open.loaded = loaded;
+    Ok(overview)
+}
+
+fn session_file_path(mut path: PathBuf) -> Result<PathBuf, String> {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) if extension.eq_ignore_ascii_case("spivac") => Ok(path),
+        Some(_) => Err("Session files must use the .spivac extension.".into()),
+        None => {
+            path.set_extension("spivac");
+            Ok(path)
+        }
+    }
+}
+
+fn create_audio_workspace(
+    audio_path: &Path,
+) -> Result<(TempDir, PathBuf, LoadedSession, SessionOverview), String> {
+    let audio_path = audio_path.canonicalize().map_err(display_error)?;
+    let audio = load_wav(&audio_path).map_err(display_error)?;
+    if audio.samples.len() < 2 {
+        return Err("Audio must contain at least two samples.".into());
+    }
+
+    let fft_size = (2..=audio.samples.len().min(2048))
+        .rev()
+        .find(|size| size.is_power_of_two())
+        .ok_or("Audio is too short to analyze.")?;
+    let analysis_parameters = EngineAnalysisParameters {
+        fft_size,
+        hop_size: 512.min(fft_size),
+        window_function: WindowFunction::Hann,
+    };
+    let max_frequency_hz = (audio.sample_rate_hz as f32 / 2.0).min(20_000.0);
+    let peak_parameters = PeakDetectionParameters {
+        min_magnitude: 1.0,
+        min_frequency_hz: 20.0_f32.min(max_frequency_hz),
+        max_frequency_hz,
+    };
+    let tracking_parameters = TrackingParameters::default();
+    let mut engine = AnalysisEngine::default();
+    let frames = engine
+        .generate_frames(&audio, analysis_parameters)
+        .map_err(display_error)?;
+    let peaks = frames
+        .iter()
+        .map(|frame| detect_peaks(frame, peak_parameters).map_err(display_error))
+        .collect::<Result<Vec<_>, _>>()?;
+    let tracks = track_peaks(&frames, &peaks, tracking_parameters).map_err(display_error)?;
+
+    let source_id = SourceId::generate();
+    let analysis_id = AnalysisId::generate();
+    let persistable = convert_to_persistable_analysis(
+        AnalysisConversionParameters {
+            analysis_id: analysis_id.clone(),
+            source_id: source_id.clone(),
+            sample_rate_hz: audio.sample_rate_hz,
+            analysis_parameters,
+            peak_detection_parameters: peak_parameters,
+            tracking_parameters,
+        },
+        &frames,
+        &peaks,
+        &tracks.tracks,
+    )
+    .map_err(display_error)?;
+    let mut audio_file = File::open(&audio_path).map_err(display_error)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = audio_file.read(&mut buffer).map_err(display_error)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let source_hash = format!("{:x}", hasher.finalize());
+    let source_name = audio_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Audio filename must be valid Unicode.")?
+        .to_owned();
+    let session_name = audio_path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Untitled")
+        .to_owned();
+    let source = AudioSource {
+        id: source_id.clone(),
+        name: source_name,
+        sample_rate_hz: u64::from(audio.sample_rate_hz),
+        channels: u64::from(audio.source_channels),
+        duration_samples: u64::try_from(audio.samples.len()).map_err(display_error)?,
+        sha256: source_hash,
+        location: SourceLocation::AbsoluteFile {
+            uri: absolute_file_uri(&audio_path)?,
+            extensions: Extensions::new(),
+        },
+        extensions: Extensions::new(),
+    };
+    let mut analysis = persistable.analysis;
+    analysis.parameters.insert(
+        "display_name".into(),
+        serde_json::json!(format!("{session_name} Analysis")),
+    );
+
+    let source_node_id = NodeId::generate();
+    let layer_id = LayerId::generate();
+    let layer_revision_id = LayerRevisionId::generate();
+    let project_id = ProjectRevisionId::generate();
+    let workspace_id = WorkspaceRevisionId::generate();
+    let branch_id = BranchId::generate();
+    let now = chrono::Utc::now().fixed_offset();
+    let session = Session {
+        format: "spivac-session".into(),
+        version: FormatVersion {
+            major: 1,
+            minor: 0,
+            extensions: Extensions::new(),
+        },
+        session: SessionMetadata {
+            id: SessionId::generate(),
+            name: session_name,
+            created_at: now.clone(),
+            modified_at: now,
+            extensions: Extensions::new(),
+        },
+        sources: vec![source],
+        analyses: vec![analysis],
+        correspondence_sets: Vec::new(),
+        region_matches: Vec::new(),
+        nodes: vec![TransformationNode {
+            id: source_node_id.clone(),
+            kind_version: 1,
+            inputs: Vec::new(),
+            enabled: true,
+            output_kind: MaterialKind::Temporal,
+            operation: Transformation::Source {
+                analysis_id: analysis_id.clone(),
+                extensions: Extensions::new(),
+            },
+            extensions: Extensions::new(),
+        }],
+        selections: Vec::new(),
+        layer_revisions: vec![LayerRevision {
+            id: layer_revision_id.clone(),
+            layer_id,
+            name: "Audio Analysis".into(),
+            output_node_id: source_node_id.clone(),
+            baseline_node_id: source_node_id.clone(),
+            visible: true,
+            muted: false,
+            solo: false,
+            extensions: Extensions::new(),
+        }],
+        project_revisions: vec![ProjectRevision {
+            id: project_id.clone(),
+            source_ids: vec![source_id.clone()],
+            analysis_ids: vec![analysis_id],
+            layer_revision_ids: vec![layer_revision_id.clone()],
+            selection_ids: Vec::new(),
+            extensions: Extensions::new(),
+        }],
+        workspace_revisions: vec![WorkspaceRevision {
+            id: workspace_id.clone(),
+            project_revision_id: project_id.clone(),
+            active_branch_id: Some(branch_id.clone()),
+            branches: vec![Branch {
+                id: branch_id,
+                name: "Main".into(),
+                head_project_revision_id: project_id.clone(),
+                extensions: Extensions::new(),
+            }],
+            comparison_slots: ComparisonSlots {
+                a: None,
+                b: None,
+                extensions: Extensions::new(),
+            },
+            extensions: Extensions::new(),
+        }],
+        commands: Vec::new(),
+        history: History {
+            current_workspace: workspace_id,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            extensions: Extensions::new(),
+        },
+        playback: Some(PlaybackState {
+            mode: PlaybackMode::Original,
+            source_id: Some(source_id),
+            layer_id: None,
+            cursor_seconds: 0.0,
+            loop_range: None,
+            speed: 1.0,
+            comparison_side: None,
+            extensions: Extensions::new(),
+        }),
+        extensions: Extensions::new(),
+    };
+    session.validate().map_err(display_error)?;
+
+    let temporary_directory = tempfile::Builder::new()
+        .prefix("spivac-workspace-")
+        .tempdir()
+        .map_err(display_error)?;
+    let session_path = temporary_directory.path().join("workspace.spivac");
+    save(&session_path, &session, &persistable.assets).map_err(display_error)?;
+    let loaded = LoadedSession::open(&session_path).map_err(display_error)?;
+    let overview = session_overview(&loaded, &session_path, false).map_err(display_error)?;
+    Ok((temporary_directory, session_path, loaded, overview))
+}
+
+fn absolute_file_uri(path: &Path) -> Result<String, String> {
+    let path = path
+        .to_str()
+        .ok_or("Audio path must be valid Unicode.")?
+        .replace('\\', "/");
+    #[cfg(windows)]
+    let path = if path.starts_with('/') {
+        path
+    } else {
+        format!("/{path}")
+    };
+    let mut uri = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Ok(uri)
+}
+
+fn session_overview(
+    loaded: &LoadedSession,
+    path: &Path,
+    is_saved: bool,
+) -> Result<SessionOverview, SessionError> {
     let session = &loaded.session;
     let sources: BTreeMap<_, _> = session
         .sources
@@ -244,6 +756,8 @@ fn session_overview(loaded: &LoadedSession, path: &Path) -> Result<SessionOvervi
         .collect();
     let mut materials = Vec::new();
 
+    // Materials have no per-item creation timestamp; preserve serialized order
+    // within the session's analysis and graph-node collections.
     for analysis in &session.analyses {
         let source = sources.get(&analysis.source_id).ok_or_else(|| {
             SessionError::Validation(format!("missing source {}", analysis.source_id))
@@ -284,9 +798,30 @@ fn session_overview(loaded: &LoadedSession, path: &Path) -> Result<SessionOvervi
                 .as_str()
         })
         .collect();
-    let mut graph_nodes: Vec<_> = session.nodes.iter().collect();
-    graph_nodes.sort_by(|left, right| left.id.cmp(&right.id));
-    for node in graph_nodes {
+    let analysis_names: BTreeMap<_, _> = session
+        .analyses
+        .iter()
+        .filter_map(|analysis| {
+            materials
+                .iter()
+                .find(|material| material.id == format!("analysis:{}", analysis.id))
+                .map(|material| (analysis.id.clone(), material.name.clone()))
+        })
+        .collect();
+    let region_operation_inputs: BTreeSet<&str> = session
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                &node.operation,
+                Transformation::FrequencyTransform { .. }
+                    | Transformation::QuantizeToScale { .. }
+                    | Transformation::HarmonicStretch { .. }
+            )
+        })
+        .filter_map(|node| node.inputs.first().map(NodeId::as_str))
+        .collect();
+    for node in &session.nodes {
         if matches!(
             node.operation,
             Transformation::Source { .. } | Transformation::Freeze { .. }
@@ -294,6 +829,8 @@ fn session_overview(loaded: &LoadedSession, path: &Path) -> Result<SessionOvervi
             node.output_kind,
             MaterialKind::Temporal | MaterialKind::Static
         ) || materialized_region_nodes.contains(node.id.as_str())
+            || (matches!(&node.operation, Transformation::ExtractRegion { .. })
+                && region_operation_inputs.contains(node.id.as_str()))
         {
             continue;
         }
@@ -302,22 +839,35 @@ fn session_overview(loaded: &LoadedSession, path: &Path) -> Result<SessionOvervi
         let source = sources.get(&source_analysis.source_id).ok_or_else(|| {
             SessionError::Validation(format!("missing source {}", source_analysis.source_id))
         })?;
-        let parent_name = node
+        let parent_node = node
             .inputs
             .first()
-            .and_then(|input| session.nodes.iter().find(|candidate| &candidate.id == input))
-            .map(|parent| {
+            .and_then(|input| {
                 session
-                    .analyses
+                    .nodes
                     .iter()
-                    .find(|analysis| {
-                        matches!(&parent.operation, Transformation::Source { analysis_id, .. } if analysis_id == &analysis.id)
-                    })
-                    .and_then(|analysis| analysis.parameters.get("display_name"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{} Analysis", source.name))
+                    .find(|candidate| &candidate.id == input)
             })
+            .filter(|parent| !matches!(&parent.operation, Transformation::ExtractRegion { .. }))
+            .or_else(|| {
+                node.inputs
+                    .first()
+                    .and_then(|input| {
+                        session
+                            .nodes
+                            .iter()
+                            .find(|candidate| &candidate.id == input)
+                    })
+                    .and_then(|region| region.inputs.first())
+                    .and_then(|input| {
+                        session
+                            .nodes
+                            .iter()
+                            .find(|candidate| &candidate.id == input)
+                    })
+            });
+        let parent_name = parent_node
+            .map(|parent| material_name_for_node(session, parent, &analysis_names))
             .unwrap_or_else(|| format!("{} Analysis", source.name));
         materials.push(MaterialSummary {
             id: format!("node:{}", node.id),
@@ -332,28 +882,17 @@ fn session_overview(loaded: &LoadedSession, path: &Path) -> Result<SessionOvervi
         });
     }
 
-    materials.sort_by(|left, right| {
-        category_order(&left.category)
-            .cmp(&category_order(&right.category))
-            .then_with(|| left.name.cmp(&right.name))
-    });
-
     Ok(SessionOverview {
         session_name: session.session.name.clone(),
-        path: path.to_string_lossy().into_owned(),
+        path: if is_saved {
+            path.to_string_lossy().into_owned()
+        } else {
+            "Unsaved workspace".into()
+        },
+        is_saved,
         materials,
         frame_extraction_supported: false,
     })
-}
-
-fn category_order(category: &str) -> u8 {
-    match category {
-        "analysis" => 0,
-        "region" => 1,
-        "frame" => 2,
-        "morph" => 3,
-        _ => 4,
-    }
 }
 
 fn analysis_presentation(
@@ -454,9 +993,8 @@ fn node_presentation(operation: &Transformation) -> (String, String) {
         Transformation::HarmonicStretch { .. } => ("derived".into(), "Harmonic Stretch".into()),
         Transformation::Gain { .. } => ("derived".into(), "Gain".into()),
         Transformation::Filter { .. } => ("derived".into(), "Filter".into()),
-        Transformation::Quantize { .. } | Transformation::QuantizeToScale { .. } => {
-            ("derived".into(), "Quantize".into())
-        }
+        Transformation::Quantize { .. } => ("derived".into(), "Quantize".into()),
+        Transformation::QuantizeToScale { .. } => ("derived".into(), "Quantize To Scale".into()),
         Transformation::SetFrequency { .. } => ("derived".into(), "Set Frequency".into()),
         Transformation::SetAmplitude { .. } => ("derived".into(), "Set Amplitude".into()),
         Transformation::Source { .. }
@@ -464,6 +1002,32 @@ fn node_presentation(operation: &Transformation) -> (String, String) {
         | Transformation::CreateRegionMatch { .. }
         | Transformation::CreateSpectralMorph { .. } => ("derived".into(), "Material".into()),
     }
+}
+
+fn material_name_for_node(
+    session: &Session,
+    node: &TransformationNode,
+    analysis_names: &BTreeMap<AnalysisId, String>,
+) -> String {
+    if let Transformation::Source { analysis_id, .. } = &node.operation {
+        return analysis_names
+            .get(analysis_id)
+            .cloned()
+            .unwrap_or_else(|| "Analysis".into());
+    }
+    let parent_name = node
+        .inputs
+        .first()
+        .and_then(|input| {
+            session
+                .nodes
+                .iter()
+                .find(|candidate| &candidate.id == input)
+        })
+        .map(|parent| material_name_for_node(session, parent, analysis_names))
+        .unwrap_or_else(|| "Material".into());
+    let (_, operation_name) = node_presentation(&node.operation);
+    format!("{parent_name} · {operation_name}")
 }
 
 fn source_analysis_for_node<'a>(
@@ -651,6 +1215,27 @@ fn advance_project_revision(
     material_name: String,
     now: chrono::DateTime<chrono::FixedOffset>,
 ) -> Result<(), SessionError> {
+    advance_workspace_revision(
+        session,
+        "extract_region",
+        format!("Extract {material_name}"),
+        now,
+        |project| {
+            project.analysis_ids.push(analysis_id.clone());
+            if !project.source_ids.contains(source_id) {
+                project.source_ids.push(source_id.clone());
+            }
+        },
+    )
+}
+
+fn advance_workspace_revision(
+    session: &mut Session,
+    command_kind: &str,
+    description: String,
+    now: chrono::DateTime<chrono::FixedOffset>,
+    update_project: impl FnOnce(&mut ProjectRevision),
+) -> Result<(), SessionError> {
     let before_workspace_id = session.history.current_workspace.clone();
     let current_workspace = session
         .workspace_revisions
@@ -666,10 +1251,7 @@ fn advance_project_revision(
         .ok_or_else(|| SessionError::Validation("missing current project".into()))?;
     let project_id = ProjectRevisionId::generate();
     project.id = project_id.clone();
-    project.analysis_ids.push(analysis_id.clone());
-    if !project.source_ids.contains(source_id) {
-        project.source_ids.push(source_id.clone());
-    }
+    update_project(&mut project);
     session.project_revisions.push(project);
 
     let workspace_id = WorkspaceRevisionId::generate();
@@ -689,9 +1271,9 @@ fn advance_project_revision(
     let command_id = CommandId::generate();
     session.commands.push(Command {
         id: command_id.clone(),
-        kind: "extract_region".into(),
+        kind: command_kind.into(),
         kind_version: 1,
-        description: format!("Extract {material_name}"),
+        description,
         created_at: now,
         before_workspace_id,
         after_workspace_id: workspace_id.clone(),
@@ -727,6 +1309,34 @@ mod tests {
     }
 
     #[test]
+    fn region_operation_request_deserializes_frontend_field_names() {
+        let selection: RegionBounds = serde_json::from_value(serde_json::json!({
+            "timeStartSeconds": 0.1,
+            "timeEndSeconds": 0.8,
+            "minFrequencyHz": 100.0,
+            "maxFrequencyHz": 1000.0,
+        }))
+        .expect("frontend region bounds");
+        assert_eq!(selection.time_start_seconds, 0.1);
+
+        let operation: RegionOperation = serde_json::from_value(serde_json::json!({
+            "kind": "harmonic_stretch",
+            "fundamentalHz": 220.0,
+            "stretchRatio": 1.5,
+        }))
+        .expect("frontend harmonic stretch request");
+        let RegionOperation::HarmonicStretch {
+            fundamental_hz,
+            stretch_ratio,
+        } = operation
+        else {
+            panic!("expected harmonic stretch request");
+        };
+        assert_eq!(fundamental_hz, 220.0);
+        assert_eq!(stretch_ratio, 1.5);
+    }
+
+    #[test]
     fn region_extraction_refreshes_and_persists_a_selectable_material() {
         let (chunk, manifest) =
             session_example::documented_examples(include_str!("../../docs/SESSION_FILE_FORMAT.md"));
@@ -739,19 +1349,45 @@ mod tests {
         let path = directory.path().join("ui-session.spivac");
         save(&path, &session, &assets).expect("save fixture session");
         let loaded = LoadedSession::open(&path).expect("load fixture session");
-        let material = session_overview(&loaded, &path)
+        let material = session_overview(&loaded, &path, true)
             .expect("catalog fixture session")
             .materials
             .into_iter()
             .find(|material| material.category == "analysis")
             .expect("source analysis");
-        let mut open = OpenSession { path, loaded };
+        let mut open = OpenSession {
+            path,
+            temporary_directory: None,
+            loaded,
+        };
         let duration = open.loaded.session.sources[0].duration_samples as f64
             / open.loaded.session.sources[0].sample_rate_hz as f64;
 
         let extraction =
             extract_region_from_open_session(&mut open, &material.id, 0.0, duration, 0.0, 20_000.0)
                 .expect("extract and persist region");
+
+        let material_order: Vec<_> = extraction
+            .overview
+            .materials
+            .iter()
+            .map(|material| material.id.clone())
+            .collect();
+        let persisted_analysis_order: Vec<_> = open
+            .loaded
+            .session
+            .analyses
+            .iter()
+            .map(|analysis| format!("analysis:{}", analysis.id))
+            .collect();
+        assert!(material_order.len() >= persisted_analysis_order.len());
+        assert_eq!(
+            &material_order[..persisted_analysis_order.len()],
+            persisted_analysis_order
+        );
+        assert!(material_order[persisted_analysis_order.len()..]
+            .iter()
+            .all(|id| id.starts_with("node:")));
 
         let extracted = extraction
             .overview
@@ -782,5 +1418,125 @@ mod tests {
             .expect("extracted analysis store")
             .verify_all()
             .expect("verify persisted analysis");
+    }
+
+    #[test]
+    fn region_transform_refreshes_catalog_and_persists_evaluated_result() {
+        let (chunk, manifest) =
+            session_example::documented_examples(include_str!("../../docs/SESSION_FILE_FORMAT.md"));
+        let session: Session = serde_json::from_str(&manifest).expect("documented session");
+        let assets = BTreeMap::from([(
+            session.analyses[0].chunks[0].path.clone(),
+            chunk.into_bytes(),
+        )]);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("ui-transform-session.spivac");
+        save(&path, &session, &assets).expect("save fixture session");
+        let loaded = LoadedSession::open(&path).expect("load fixture session");
+        let source_material = session_overview(&loaded, &path, true)
+            .expect("catalog fixture session")
+            .materials
+            .into_iter()
+            .find(|material| material.category == "analysis")
+            .expect("source analysis");
+        let mut open = OpenSession {
+            path,
+            temporary_directory: None,
+            loaded,
+        };
+        let mut source_session = open.loaded.session.clone();
+        let source_node =
+            resolve_material_node(&mut source_session, &source_material.id).expect("source node");
+        let source_view = evaluate_material(&open.loaded, &source_session, &source_node)
+            .expect("evaluate source material");
+        let source_frequency = source_view.frames[0].observations[0].frequency_hz;
+        let duration = source_view.time_end_seconds;
+
+        let transformed = apply_region_operation_to_session(
+            &mut open,
+            &source_material.id,
+            RegionBounds {
+                time_start_seconds: 0.0,
+                time_end_seconds: duration,
+                min_frequency_hz: 20.0,
+                max_frequency_hz: 20_000.0,
+            },
+            RegionOperation::FrequencyTransform {
+                mode: RegionFrequencyMode::Additive,
+                amount: 10.0,
+            },
+        )
+        .expect("apply and persist region transform");
+
+        let catalog_material = transformed
+            .overview
+            .materials
+            .iter()
+            .find(|material| material.id == transformed.material_id)
+            .expect("transformed material appears in refreshed catalog");
+        assert_eq!(catalog_material.category, "derived");
+        assert_eq!(catalog_material.creation_method, "Frequency Transform");
+        assert_eq!(
+            catalog_material.name,
+            format!("{} · Frequency Transform", source_material.name)
+        );
+
+        let reloaded = LoadedSession::open(&open.path).expect("reopen persisted session");
+        let mut transformed_session = reloaded.session.clone();
+        let target = resolve_material_node(&mut transformed_session, &transformed.material_id)
+            .expect("resolve transformed material");
+        let transformed_view = evaluate_material(&reloaded, &transformed_session, &target)
+            .expect("evaluate persisted transformed material");
+        let transformed_frequency = transformed_view.frames[0].observations[0].frequency_hz;
+        assert!((transformed_frequency - source_frequency - 10.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn opening_audio_creates_an_evaluable_unsaved_workspace_that_can_be_saved() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let audio_path = directory.path().join("Bell Tone.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&audio_path, spec).expect("create test WAV");
+        for index in 0..4_800 {
+            let sample =
+                (16_000.0 * (std::f32::consts::TAU * 440.0 * index as f32 / 48_000.0).sin()) as i16;
+            writer.write_sample(sample).expect("write WAV sample");
+        }
+        writer.finalize().expect("finish test WAV");
+
+        let (temporary_directory, path, loaded, overview) =
+            create_audio_workspace(&audio_path).expect("analyze audio into workspace");
+        assert!(!overview.is_saved);
+        assert_eq!(overview.path, "Unsaved workspace");
+        assert_eq!(overview.materials.len(), 1);
+        assert_eq!(overview.materials[0].name, "Bell Tone Analysis");
+        let SourceLocation::AbsoluteFile { uri, .. } = &loaded.session.sources[0].location else {
+            panic!("audio source should remain linked to its original file");
+        };
+        assert!(uri.contains("Bell%20Tone.wav"));
+
+        let mut open = OpenSession {
+            path,
+            temporary_directory: Some(temporary_directory),
+            loaded,
+        };
+        let mut session = open.loaded.session.clone();
+        let target = resolve_material_node(&mut session, &overview.materials[0].id)
+            .expect("resolve imported analysis");
+        let view =
+            evaluate_material(&open.loaded, &session, &target).expect("evaluate imported audio");
+        assert!(view.observation_count > 0);
+
+        let saved_path = directory.path().join("Bell Tone.spivac");
+        let saved = save_open_session_as(&mut open, saved_path.clone()).expect("save workspace");
+        assert!(saved.is_saved);
+        assert_eq!(saved.path, saved_path.to_string_lossy());
+        assert!(open.temporary_directory.is_none());
+        LoadedSession::open(&saved_path).expect("reopen saved workspace");
     }
 }

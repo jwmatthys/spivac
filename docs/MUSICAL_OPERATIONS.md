@@ -139,6 +139,27 @@ non-positive results are rejected. The operation can be scoped to an existing
 selection and changes no observation data other than frequency. It does not
 detect or classify harmonics.
 
+### Desktop UI Integration
+
+The region-operation UI uses these existing evaluator operations; it does not
+reimplement their frequency math. A selected time/frequency rectangle is
+represented by an `ExtractRegion` graph input, followed by the chosen
+transformation. The evaluated graph result is persisted as a derived material
+and exposed in the Material Browser.
+
+The current dialogs expose Additive, Multiplicative, and Exponential Frequency
+Transform; Major, Natural Minor, Chromatic 12-TET, Pentatonic Major, and
+Pentatonic Minor scale quantization; and Harmonic Stretch. Exponential mode
+uses a fixed 440 Hz pivot. Quantize To Scale maps the selected C-B root at
+octave 4 to frequency and currently supplies a fixed 100-cent tolerance. The
+backend also supports Chromatic 24-TET, but that option is not currently
+exposed by the dialog.
+
+The UI's `freeze_material` command evaluates the frame nearest the playhead
+through the existing Freeze evaluator and renders a transient canvas overlay.
+It does not persist the Freeze node or produce audio. Extracted Frame
+materialization remains unsupported.
+
 ---
 
 ## Foundational Operations

@@ -33,6 +33,7 @@ track correspondence in a reusable `RegionMatch`.
 | `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, persisted correspondence sets and region matches, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; track and track-set selections; observation-backed track freezes; explicit full-analysis integrity verification. |
 | `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
+| `ui` | Tauri desktop can analyze a WAV into a temporary unsaved workspace, save it as a `.spivac` session, open existing sessions, and expose their evaluated materials to the frontend. Imported audio remains linked to its original file. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection, parameter validation, two-analysis correspondence nodes and three-input region-match nodes. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
 | `evaluation` | Source, freeze, gain, filter, scale quantize, harmonic stretch, region extraction/materialization, track correspondence, region matching, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
@@ -42,8 +43,8 @@ Analysis tracks are inferred continuity, not voices or instruments. Peak
 detection reports independent frame-local observations; tracking links them
 without assigning musical meaning. Persisted tracks are represented by
 `Analysis.track_ids` and observation `track_id` references, not separate track
-records. Additional musical operations, playback, spectrogram rendering and UI
-integration remain unimplemented.
+records. Audio playback and additional analysis formats remain unimplemented. Browser-only
+frontend preview does not have access to local files or the Tauri session bridge.
 
 ## Evaluation and caching
 

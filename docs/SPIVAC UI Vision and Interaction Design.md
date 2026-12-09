@@ -92,21 +92,18 @@ The spectral canvas should occupy the vast majority of screen space.
 The Material Browser presents compositional materials rather than implementation details.
 
 ```text
-Bell.wav
- ├─ Analysis
- ├─ Region: Attack
- └─ Region: Sustain
-
-Trombone.wav
- ├─ Analysis
- └─ Region: Sustain
-
-Morph A
-
-Hybrid Material 1
+MATERIALS
+Bell Analysis
+Bell Attack
+Trombone Sustain
+Bell→Trombone Morph
+Quantized Morph
 ```
 
-Users should work with analyses, extracted regions, spectral morphs, and frozen materials.
+All analyses, extracted regions, frames, morphs, and derived materials appear
+as peers in one list. Do not organize them by implementation type or display
+provenance there. Restrained type glyphs may distinguish entries; type,
+creation method, and provenance belong in the Inspector.
 
 ---
 

@@ -3,5 +3,11 @@
   "identifier": "default",
   "description": "Default capabilities for the SPIVAC desktop workspace",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open"]
+  "permissions": [
+    "core:default",
+    "core:window:allow-destroy",
+    "dialog:allow-open",
+    "dialog:allow-save",
+    "dialog:allow-message"
+  ]
 }

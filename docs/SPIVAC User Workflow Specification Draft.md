@@ -28,26 +28,36 @@ Analyze
 
 ## Import Audio
 
-Users import one or more audio files.
+With no workspace open, users start with **Open Audio** and select a WAV file.
+SPIVAC analyzes the file and opens an unsaved workspace containing its analysis.
+The source audio remains linked at its original location. Users can save the
+workspace as a `.spivac` session at any time using **Save Workspace**.
 
-Examples:
+Before replacing or closing an unsaved workspace, SPIVAC offers Save, Discard,
+and Cancel. **Open Workspace** is the secondary action for loading a previously
+saved `.spivac` session. The browser-only preview cannot open local files; file
+import and session commands require the desktop app.
+
+The initial audio importer supports WAV files only.
+Each audio file starts its own workspace; adding several source files to one
+workspace is not available yet.
+
+Example input:
 
 ```text
 Bell.wav
-Trombone.wav
-Voice.wav
-Piano.wav
 ```
 
 SPIVAC generates analyses and displays them in the Material Browser.
 
 ```text
-Bell.wav
- └ Analysis
-
-Trombone.wav
- └ Analysis
+MATERIALS
+Bell Analysis
 ```
+
+The browser keeps analyses, extracted regions, frames, morphs, and other
+derived materials together as peers. Their type and provenance are shown in
+the Inspector, not as browser groups or nested rows.
 
 ---
 
@@ -61,6 +71,7 @@ Examples:
 Bell Analysis
 Bell Attack Region
 Bell→Trombone Morph
+Quantized Morph
 ```
 
 The selected material becomes the active display on the spectral canvas.
@@ -124,17 +135,19 @@ Plays the selected material from its beginning.
 F
 ```
 
-Holds the current spectral frame and sustains it.
+Evaluates the frame nearest the playhead and displays its observations as a
+temporary overlay on the canvas.
 
 Purpose:
 
 ```text
-Hear the harmonic content of a single frame.
+Inspect the harmonic content of a single frame.
 ```
 
-Freeze is an audition tool only.
+This initial UI implementation does not produce audio. Freeze is transient:
+it creates no material and is not persisted.
 
-No new material is created.
+---
 
 ---
 
@@ -209,15 +222,46 @@ When a region exists, pressing `X` follows the Extract Region path and creates
 a reusable material. No additional confirmation is required.
 
 When no region exists, `X` follows the Extract Frame path and uses the current
-playhead position to create a persistent Extracted Frame.
+playhead position. Frame materialization is not currently supported, so the
+UI reports the limitation and creates no material.
 
 Example:
 
 ```text
-Bell.wav
- ├ Analysis
- └ Bell Attack
+MATERIALS
+Bell Analysis
+Bell Attack
 ```
+
+## Transform a Region
+
+Right-click the Spectral Canvas with a region selected to open:
+
+```text
+Extract Region
+Frequency Transform
+Quantize To Scale
+Harmonic Stretch
+Properties
+Clear Selection
+```
+
+Frequency Transform, Quantize To Scale, and Harmonic Stretch open focused
+dialogs. Their operations use the existing evaluator and create a persisted
+derived material; the result appears in the Material Browser and becomes
+active. The Inspector offers the same three actions while a region is selected.
+
+Current dialog defaults and constraints:
+
+- Exponential Frequency Transform uses a fixed 440 Hz pivot.
+- Quantize To Scale converts the selected C-B root at octave 4 to frequency
+  and uses a fixed 100-cent tolerance.
+- Harmonic Stretch requires positive fundamental frequency and ratio.
+
+Without a region, the context menu offers Extract Frame (disabled), Mark Frame,
+Freeze, and Properties. Extract Frame remains unavailable until backend frame
+materialization exists. Freeze currently shows a temporary visual overlay only;
+audio audition is not yet available.
 
 ---
 
@@ -232,7 +276,6 @@ Bell Analysis
 → Extract Region
 → Frequency Transform
 → Quantize
-→ Extract Frame
 ```
 
 Each result becomes a new material.
@@ -428,15 +471,10 @@ The user builds a collection of spectral materials.
 Example:
 
 ```text
-Bell.wav
- └ Analysis
-
+MATERIALS
+Bell Analysis
 Bell Attack
-
 Bell→Trombone Morph
-
-Extracted Frame 01
-
 Quantized Morph
 ```
 

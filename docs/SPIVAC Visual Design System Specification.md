@@ -86,6 +86,14 @@ Purpose:
 
 Visual comparison only.
 
+## Material Browser Rows
+
+Render every material as a peer in one compact list, without folders or
+type-based sections. Use the existing muted palette and restrained glyphs
+(`∿` Analysis, `◇` Region, `◈` Frame, `◆` Morph, `▣` Derived) for quick
+recognition. Keep material names primary; omit provenance and creation details
+from browser rows. Show that metadata in the Inspector.
+
 ---
 
 ## Hovered Track
@@ -116,9 +124,11 @@ Persistent until deselected.
 White
 ```
 
-Distinct from the active cyan material.
+Distinct from the active cyan material. In the current UI, Freeze renders a
+temporary white observation overlay at the playhead; it does not produce
+audio or create a persistent material.
 
-Indicates currently sustained spectral state.
+Indicates the inspected frozen spectral state.
 
 ---
 
@@ -364,7 +374,23 @@ The inspector should not be required for ordinary composition.
 
 ---
 
-# 14. Animation and Feedback
+# 14. Operation Menus and Dialogs
+
+The spectral canvas context menu is compact and subordinate to the spectrum.
+Use restrained separators between extraction, transformation, and general
+actions. Unavailable operations remain visibly disabled and explain why.
+
+Transform dialogs use the dark panel palette, compact labeled controls, and
+clear Cancel/Apply actions. Keep the canvas visible behind a subtle backdrop
+where practical. Validation errors should be readable and must not silently
+discard invalid values.
+
+Region transformations are also available as Inspector buttons. Both entry
+points should use the same operation actions and produce consistent feedback.
+
+---
+
+# 15. Animation and Feedback
 
 Animations should be subtle.
 
@@ -387,7 +413,7 @@ Not playful.
 
 ---
 
-# 15. Accessibility
+# 16. Accessibility
 
 Requirements:
 
@@ -400,7 +426,7 @@ The interface should remain usable without reliance on color alone.
 
 ---
 
-# 16. Long-Term Visual Identity
+# 17. Long-Term Visual Identity
 
 SPIVAC should ultimately feel like:
 

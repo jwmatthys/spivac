@@ -26,10 +26,14 @@ fn main() {
             transform::scale_frequency_log,
             audio::start_playback,
             audio::stop_playback,
+            ui::open_audio,
             ui::open_session,
             ui::reload_session,
+            ui::save_session_as,
             ui::get_material_view,
             ui::extract_region,
+            ui::apply_region_operation,
+            ui::freeze_material,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
