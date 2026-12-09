@@ -155,12 +155,21 @@ octave 4 to frequency and currently supplies a fixed 100-cent tolerance. The
 backend also supports Chromatic 24-TET, but that option is not currently
 exposed by the dialog.
 
-The UI's `freeze_material` command evaluates the frame nearest the playhead
-through the existing Freeze evaluator and renders a transient canvas overlay.
-It does not persist the Freeze node or produce audio. Extract Frame separately
+Freeze audition evaluates the frame nearest the playhead through the existing
+Freeze evaluator, renders its observations and shows a transient canvas overlay.
+It does not persist the Freeze node. Extract Frame separately
 persists a marked Freeze node as a zero-duration material, retaining its input,
 resolved frame time and name without duplicating observations. Static materials
 can use the same frequency, scale and harmonic transforms without a region.
+
+Material audition passes evaluator output to one offline additive renderer.
+At 48 kHz it interpolates tracked frequencies and amplitudes between temporal
+frames, fades unmatched observations between frames, and renders static or
+single-frame material for two seconds. Frequencies at or above Nyquist are
+omitted. A 20 ms attack/release and peak normalization to 0.8 prevent boundary
+clicks and clipping; silence remains silent. The mono PCM buffer is played by
+the desktop WebView's Web Audio device, independently of the evaluator and
+renderer. It is an approximation, not reconstruction of the source recording.
 
 ---
 

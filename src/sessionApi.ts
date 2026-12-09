@@ -52,6 +52,15 @@ export type ExtractionResult = {
   materialId: string
 }
 
+export type RenderedAudition = {
+  sampleRate: number
+  samples: number[]
+  frozenView: MaterialView | null
+}
+
+export const renderMaterial = (materialId: string, startSeconds: number, freeze: boolean) =>
+  invoke<RenderedAudition>('render_material', { materialId, startSeconds, freeze })
+
 export type RegionOperation =
   | {
       kind: 'frequency_transform'

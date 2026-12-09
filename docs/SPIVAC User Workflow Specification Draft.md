@@ -139,6 +139,8 @@ Space
 ```
 
 Plays the selected material beginning at the current playhead position.
+Press Space again to stop; if rendering is still underway, its result will not
+be played.
 
 ## Play From Beginning
 
@@ -146,7 +148,7 @@ Plays the selected material beginning at the current playhead position.
 Shift + Space
 ```
 
-Plays the selected material from its beginning.
+Plays the selected material from its beginning, replacing any current audition.
 
 ## Freeze Audition
 
@@ -154,17 +156,21 @@ Plays the selected material from its beginning.
 F
 ```
 
-Evaluates the frame nearest the playhead and displays its observations as a
-temporary overlay on the canvas.
+Evaluates the frame nearest the playhead, displays a temporary overlay, and
+auditions its spectrum for two seconds. A selected static material is auditioned
+directly. Freeze is transient: it creates no material and is not persisted.
 
 Purpose:
 
 ```text
-Inspect the harmonic content of a single frame.
+Hear the harmonic content of a single frame.
 ```
 
-This initial UI implementation does not produce audio. Freeze is transient:
-it creates no material and is not persisted.
+Audition uses offline additive resynthesis, not the original recorded audio.
+Temporal materials play over their evaluated frame times; static and single-frame
+materials sound for two seconds. A 20 ms attack and release soften boundaries.
+At the exact end of a temporal material no audio remains, so move the playhead
+earlier or use Shift+Space. The playhead does not advance during playback.
 
 ---
 
@@ -275,8 +281,8 @@ Current dialog defaults and constraints:
 
 Without a region, the context menu offers Mark Frame, Freeze, Extract Frame,
 and Properties. For a selected static frame, the Inspector offers the same
-three transforms for the whole frame without a region. Freeze currently shows a
-temporary visual overlay only; audio audition is not yet available.
+three transforms for the whole frame without a region. Freeze shows a temporary
+overlay and auditions it without creating a material.
 
 ---
 

@@ -808,6 +808,10 @@ fn spectral_morph_interpolates_matched_tracks_and_fades_unmatched_tracks() {
         .expect("morphed session evaluator")
         .evaluate(&midpoint_source)
         .expect("evaluate persisted morph");
+    let morph_audio =
+        spivac::rendering::render_material(&evaluated, evaluated.frames[0].timestamp_seconds)
+            .expect("render persisted morph");
+    assert!(morph_audio.samples.iter().any(|sample| sample.abs() > 0.01));
     assert_eq!(
         evaluated
             .frames

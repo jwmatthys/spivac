@@ -133,9 +133,10 @@ Persistent until deselected.
 White
 ```
 
-Distinct from the active cyan material. In the current UI, Freeze renders a
-temporary white observation overlay at the playhead; it does not produce
-audio or create a persistent material.
+Distinct from the active cyan material. Freeze renders a temporary white
+observation overlay at the playhead and auditions it without creating a
+persistent material. Rendering and playback state remain visually subordinate
+in the status bar.
 
 Indicates the inspected frozen spectral state.
 

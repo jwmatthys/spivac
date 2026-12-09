@@ -20,12 +20,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::State;
 use tempfile::TempDir;
 
 #[derive(Default)]
-pub struct UiState(Mutex<Option<OpenSession>>);
+pub struct UiState(Arc<Mutex<Option<OpenSession>>>);
 
 struct OpenSession {
     path: PathBuf,
@@ -71,6 +71,14 @@ pub struct MaterialView {
     pub track_count: usize,
     pub observation_count: usize,
     pub frames: Vec<ViewFrame>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderedAudition {
+    pub sample_rate: u32,
+    pub samples: Vec<f32>,
+    pub frozen_view: Option<MaterialView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -193,6 +201,55 @@ pub fn get_material_view(
     let mut session = open.loaded.session.clone();
     let target = resolve_material_node(&mut session, &material_id).map_err(display_error)?;
     evaluate_material(&open.loaded, &session, &target).map_err(display_error)
+}
+
+#[tauri::command]
+pub async fn render_material(
+    material_id: String,
+    start_seconds: f64,
+    freeze: bool,
+    state: State<'_, UiState>,
+) -> Result<RenderedAudition, String> {
+    let open_state = Arc::clone(&state.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let computed = {
+            let guard = open_state.lock().map_err(display_error)?;
+            let open = guard.as_ref().ok_or("no session is open")?;
+            evaluate_for_audition(open, &material_id, start_seconds, freeze)?
+        };
+        let pcm = spivac::rendering::render_material(&computed, start_seconds)?;
+        Ok(RenderedAudition {
+            sample_rate: pcm.sample_rate,
+            samples: pcm.samples,
+            frozen_view: freeze.then(|| adapt_view(&computed)),
+        })
+    })
+    .await
+    .map_err(display_error)?
+}
+
+fn evaluate_for_audition(
+    open: &OpenSession,
+    material_id: &str,
+    start_seconds: f64,
+    freeze: bool,
+) -> Result<Arc<ComputedView>, String> {
+    let mut session = open.loaded.session.clone();
+    let input = resolve_material_node(&mut session, material_id).map_err(display_error)?;
+    let input_kind = session
+        .nodes
+        .iter()
+        .find(|node| node.id == input)
+        .ok_or("material node not found")?
+        .output_kind;
+    let target = if freeze && input_kind == MaterialKind::Temporal {
+        add_freeze_node(&open.loaded, &mut session, input, start_seconds, None)?
+    } else {
+        input
+    };
+    let stores = analysis_stores(&open.loaded, &session).map_err(display_error)?;
+    let mut evaluator = Evaluator::new(&session, stores).map_err(display_error)?;
+    evaluator.evaluate(&target).map_err(display_error)
 }
 
 #[tauri::command]
@@ -1641,6 +1698,10 @@ mod tests {
             .expect("extracted material appears in refreshed catalog");
         assert_eq!(extracted.category, "region");
         assert_eq!(extracted.creation_method, "Extract Region");
+        let region_view = evaluate_for_audition(&open, &extraction.material_id, 0.0, false)
+            .expect("evaluate region for audition");
+        let audio = spivac::rendering::render_material(&region_view, 0.0).expect("render region");
+        assert!(audio.samples.iter().any(|sample| sample.abs() > 0.01));
 
         let reloaded = LoadedSession::open(&open.path).expect("reopen persisted session");
         let mut session = reloaded.session.clone();
@@ -1795,6 +1856,13 @@ mod tests {
         assert_eq!(view.duration_seconds, 0.0);
         assert_eq!(view.frames.len(), 1);
         assert_eq!(view.observation_count, 1);
+        for freeze in [false, true] {
+            let frame_view = evaluate_for_audition(&open, &extracted.material_id, 0.0, freeze)
+                .expect("evaluate static frame for audition");
+            let audio = spivac::rendering::render_material(&frame_view, 0.0).expect("render frame");
+            assert_eq!(audio.samples.len(), 96_000);
+            assert!(audio.samples.iter().any(|sample| sample.abs() > 0.01));
+        }
 
         let transforms = [
             RegionOperation::FrequencyTransform {
@@ -1822,6 +1890,12 @@ mod tests {
             let target = resolve_material_node(&mut session, &result.material_id).unwrap();
             let transformed = evaluate_material(&open.loaded, &session, &target)
                 .expect("evaluate transformed frame");
+            let audition = evaluate_for_audition(&open, &result.material_id, 0.0, false).unwrap();
+            assert!(spivac::rendering::render_material(&audition, 0.0)
+                .unwrap()
+                .samples
+                .iter()
+                .any(|sample| sample.abs() > 0.01));
             assert!(transformed.is_static);
             assert_eq!(transformed.observation_count, view.observation_count);
             assert_eq!(transformed.duration_seconds, 0.0);
@@ -1953,6 +2027,22 @@ mod tests {
         assert!(view.observation_count > 0);
 
         let midpoint = (view.frames[0].time_seconds + view.frames[1].time_seconds) / 2.0;
+        let nodes_before = open.loaded.session.nodes.len();
+        let frozen = evaluate_for_audition(&open, &overview.materials[0].id, midpoint, true)
+            .expect("evaluate transient freeze for audition");
+        let audio = spivac::rendering::render_material(&frozen, midpoint).expect("render freeze");
+        assert_eq!(audio.samples.len(), 96_000);
+        assert!(audio.samples.iter().any(|sample| sample.abs() > 0.01));
+        assert_eq!(open.loaded.session.nodes.len(), nodes_before);
+        let temporal =
+            evaluate_for_audition(&open, &overview.materials[0].id, midpoint, false).unwrap();
+        assert!(
+            spivac::rendering::render_material(&temporal, midpoint)
+                .unwrap()
+                .samples
+                .len()
+                < 4_800
+        );
         let frame = extract_frame_from_open_session(&mut open, &overview.materials[0].id, midpoint)
             .expect("extract frame in unsaved workspace");
         let summary = frame

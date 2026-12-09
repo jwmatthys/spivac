@@ -7,14 +7,17 @@ import {
   applyRegionOperation,
   extractFrame,
   extractRegion,
-  freezeMaterial,
   getMaterialView,
   openAudio,
   openSession,
   reloadSession,
+  renderMaterial,
   saveSessionAs,
 } from './sessionApi'
 import type { MaterialCategory, MaterialSummary, MaterialView, RegionOperation, SessionOverview } from './sessionApi'
+import { AudioPlayer } from './audioPlayer'
+import type { AuditionState } from './audioPlayer'
+import { auditionShortcut } from './auditionShortcuts'
 import './App.css'
 
 type LayerKey =
@@ -450,6 +453,8 @@ function App() {
   const [frozenAt, setFrozenAt] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
+  const [auditionState, setAuditionState] = useState<AuditionState>('stopped')
+  const player = useRef<AudioPlayer | null>(null)
   const noticeTimeout = useRef<number | undefined>()
   const selectionDrag = useRef<SelectionDrag | null>(null)
   const viewRequest = useRef(0)
@@ -488,6 +493,7 @@ function App() {
   }
 
   async function loadMaterial(materialId: string, session = overview): Promise<boolean> {
+    player.current?.stop()
     setActiveId(materialId)
     setActiveView(undefined)
     setReferenceIds((current) => current.filter((id) => id !== materialId))
@@ -556,6 +562,15 @@ function App() {
   }
 
   useEffect(() => {
+    return () => {
+      if (player.current) {
+        void player.current.close().catch((error: unknown) => console.error('Could not close audio:', error))
+        player.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
     if (!desktopAppAvailable || !overview || overview.isSaved) return
     let disposed = false
     let unlisten: (() => void) | undefined
@@ -596,6 +611,7 @@ function App() {
         filters: [{ name: 'WAV Audio', extensions: ['wav'] }],
       })
       if (!path || Array.isArray(path)) return
+      player.current?.stop()
       setBusy(true)
       viewRequest.current += 1
       const session = await openAudio(path)
@@ -630,6 +646,7 @@ function App() {
         filters: [{ name: 'SPIVAC Session', extensions: ['spivac'] }],
       })
       if (!path || Array.isArray(path)) return
+      player.current?.stop()
       setBusy(true)
       viewRequest.current += 1
       const session = await openSession(path)
@@ -871,21 +888,30 @@ function App() {
     setContextMenu(null)
   }
 
-  async function freezeCurrentFrame() {
+  async function startAudition(freeze: boolean, fromBeginning = false) {
     if (!activeMaterial || !activeView || busy) {
-      announce('Select a loaded material before freezing a frame.')
+      announce('Select a loaded material before auditioning.')
       return
     }
+    if (!desktopAppAvailable) {
+      announce('Audio audition requires the SPIVAC desktop app.')
+      return
+    }
+    const start = fromBeginning ? activeView.timeStartSeconds : timeAtPlayhead
     try {
-      setBusy(true)
-      const frozen = await freezeMaterial(activeMaterial.id, timeAtPlayhead)
-      setFrozenView(frozen)
-      setFrozenAt(timeAtPlayhead)
-      announce('Frame frozen on the canvas. Audio audition is not yet available.')
+      const audioPlayer = player.current ?? new AudioPlayer(
+        setAuditionState,
+        () => new AudioContext(),
+        (message) => announce(`Could not audition material: ${message}`),
+      )
+      player.current = audioPlayer
+      const result = await audioPlayer.play(() => renderMaterial(activeMaterial.id, start, freeze))
+      if (result?.frozenView) {
+        setFrozenView(result.frozenView)
+        setFrozenAt(start)
+      }
     } catch (error) {
-      announce(`Could not freeze frame: ${String(error)}`)
-    } finally {
-      setBusy(false)
+      announce(`Could not audition material: ${String(error)}`)
     }
   }
 
@@ -921,7 +947,7 @@ function App() {
         announce('Marker added to the timeline.')
         break
       case 'freeze':
-        void freezeCurrentFrame()
+        void startAudition(true)
         break
       case 'show_properties':
         setInspectorVisible(true)
@@ -1035,9 +1061,14 @@ function App() {
       setPlayhead((position) => Math.max(0, Math.min(1, position + direction * 0.0125)))
       return
     }
-    if ((event.key === ' ' || event.code === 'Space') && !event.repeat) {
+    const audition = auditionShortcut(event, player.current?.getState() ?? 'stopped')
+    if (audition) {
       event.preventDefault()
-      announce(event.shiftKey ? 'Play from beginning is not available yet.' : 'Playback is not available yet.')
+      if (audition === 'stop') {
+        player.current?.stop()
+      } else {
+        void startAudition(audition === 'freeze', audition === 'restart')
+      }
       return
     }
     if (event.key.toLowerCase() === 'm' && !event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -1046,10 +1077,6 @@ function App() {
         { id: Date.now(), label: String.fromCharCode(65 + (current.length % 26)), position: playhead },
       ])
       announce('Marker added to the timeline.')
-      return
-    }
-    if (event.key.toLowerCase() === 'f' && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      runOperation('freeze')
       return
     }
     if (event.key.toLowerCase() === 'x' && !event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -1679,8 +1706,10 @@ function App() {
           <span className="status-indicator" />
           <span>{overview ? overview.isSaved ? 'Session workspace' : 'Unsaved workspace' : 'No workspace open'}</span>
           <span className="status-dot">·</span>
-          <span>
-            {busy
+          <span aria-live="polite">
+            {auditionState === 'rendering' ? 'Rendering audio…'
+              : auditionState === 'playing' ? 'Playing'
+              : busy
               ? 'Working…'
               : overview
                 ? overview.isSaved ? 'Session data loaded' : 'Unsaved workspace · save to keep it'
@@ -1690,7 +1719,7 @@ function App() {
           </span>
         </div>
         <div className="keyboard-hints">
-          <span><kbd>Space</kbd> Play</span><span><kbd>F</kbd> Freeze</span><span><kbd>M</kbd> Mark</span>
+          <span><kbd>Space</kbd> {auditionState === 'stopped' ? 'Play' : 'Stop'}</span><span><kbd>F</kbd> Freeze</span><span><kbd>M</kbd> Mark</span>
           <span><kbd>X</kbd> Extract</span><span><kbd>Esc</kbd> Clear region</span><span><kbd>I</kbd> Inspector</span>
         </div>
       </footer>

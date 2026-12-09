@@ -168,7 +168,8 @@ The session desktop bridge exposes the following commands:
 - `get_material_view`: evaluate a selected material and return display-ready observations.
 - `extract_region`: persist the selected region as a derived analysis, save the session, and return the refreshed catalog.
 - `apply_region_operation`: extract the selected rectangle into an evaluator input, apply a supported transformation, persist the graph revision, and return the refreshed catalog.
-- `freeze_material`: evaluate the frame nearest the playhead for a temporary frozen canvas overlay; it does not persist a material or provide audio audition.
+- `render_material`: evaluate a material or transient freeze and render mono PCM for audition without creating a material.
+- `freeze_material`: evaluate the frame nearest the playhead for a temporary frozen canvas overlay without persistence.
 
 ---
 
@@ -389,6 +390,7 @@ Space
 ```
 
 Play selected material from current playhead position.
+Press Space again to stop, including while rendering.
 
 ### Play From Beginning
 
@@ -399,6 +401,7 @@ Shift + Space
 ```
 
 Play selected material from its beginning.
+This restarts audition even if another audition is playing.
 
 ### Freeze
 
@@ -408,8 +411,17 @@ Shortcut:
 F
 ```
 
-Evaluate the frame nearest the playhead and display its observations as a
-temporary overlay on the canvas. Audio audition is not yet available.
+Evaluate the frame nearest the playhead, display its observations as a
+temporary overlay, and audition its sustained spectrum. For a static material,
+audition that material directly. Freeze does not add a material.
+
+All material types use the same evaluator and offline additive renderer.
+Static frames sound for two seconds with a 20 ms attack and release. Temporal
+materials use their evaluated frame timestamps; playback at the exact end
+reports that no audio remains. The playhead indicates the start position and
+does not follow playback in this phase. Audio output uses the desktop WebView's
+Web Audio device; rendering, output failures, and interrupted output are
+reported in the workspace.
 
 Purpose:
 
@@ -507,8 +519,7 @@ Properties
 The context menu and Inspector expose the same region transformation actions.
 The Inspector also offers these transforms for an entire static frame without
 a region selection. Extract Frame requires a temporal source. `Properties`
-shows the Inspector. `Freeze` displays the evaluated frame as a temporary
-canvas overlay; sound audition remains unavailable.
+shows the Inspector. `Freeze` displays and auditions a transient frame.
 
 ---
 

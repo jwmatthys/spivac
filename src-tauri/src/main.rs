@@ -2,7 +2,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod analysis;
-mod audio;
 mod io;
 mod transform;
 mod ui;
@@ -24,13 +23,12 @@ fn main() {
             transform::midi_to_freq,
             transform::freq_to_note_name,
             transform::scale_frequency_log,
-            audio::start_playback,
-            audio::stop_playback,
             ui::open_audio,
             ui::open_session,
             ui::reload_session,
             ui::save_session_as,
             ui::get_material_view,
+            ui::render_material,
             ui::extract_region,
             ui::extract_frame,
             ui::apply_region_operation,
