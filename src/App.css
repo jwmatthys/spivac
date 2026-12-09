@@ -710,6 +710,30 @@ kbd {
   touch-action: none;
 }
 
+.spectral-svg.selection-cursor-move {
+  cursor: move;
+}
+
+.spectral-svg.selection-cursor-left,
+.spectral-svg.selection-cursor-right {
+  cursor: ew-resize;
+}
+
+.spectral-svg.selection-cursor-top,
+.spectral-svg.selection-cursor-bottom {
+  cursor: ns-resize;
+}
+
+.spectral-svg.selection-cursor-top-left,
+.spectral-svg.selection-cursor-bottom-right {
+  cursor: nwse-resize;
+}
+
+.spectral-svg.selection-cursor-top-right,
+.spectral-svg.selection-cursor-bottom-left {
+  cursor: nesw-resize;
+}
+
 .frequency-grid-line {
   stroke: #293138;
   stroke-width: 1;
@@ -766,6 +790,33 @@ kbd {
   stroke-width: 1.7;
   stroke-opacity: 0.96;
   vector-effect: non-scaling-stroke;
+}
+
+.region-selection-group.is-hovered .region-selection {
+  fill: rgba(120, 216, 237, 0.2);
+  stroke: #a4f0f7;
+  stroke-width: 2;
+  filter: drop-shadow(0 0 2px #4cc4d45c);
+}
+
+.region-selection-group.is-moving .region-selection {
+  fill: rgba(120, 216, 237, 0.24);
+}
+
+.region-selection-group.is-resizing .region-selection {
+  stroke-width: 2.2;
+}
+
+.region-selection-handle {
+  fill: #142126;
+  stroke: #9ce9f2;
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.region-selection-handle.is-hovered {
+  fill: #c9f8fc;
+  stroke: #f3feff;
 }
 
 .observation-point {

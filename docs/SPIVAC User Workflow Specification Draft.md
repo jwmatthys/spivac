@@ -188,19 +188,12 @@ Extracted Frame 01
 
 appears in the Material Browser.
 
-Extracted Frames can:
-
-- be transformed
-- be quantized
-- be morphed
-- be exported
-- be saved with the project
-
-**Current Phase 3 limitation:** the backend does not yet materialize an
-Extracted Frame. Until that capability is implemented, pressing `X` without an
-active region reports that frame extraction is unavailable; the UI does not
-create a demonstration or substitute material. Freeze remains an audition
-operation and does not create an Extracted Frame.
+Extracted frames can be selected, transformed, quantized, and saved with the
+workspace. They are zero-duration spectral states backed by the existing Freeze
+evaluator, with the nearest frame resolved earlier on a tie. The canvas uses a
+display-only time window; the Inspector shows the resolved source time. Freeze
+remains a separate transient overlay and does not create an Extracted Frame.
+Material export and morphing static frames are future workflows.
 
 ---
 
@@ -220,14 +213,18 @@ confirmation step and Enter is not required. Press `Esc` to clear the active
 selection. A user may have zero or one active region selection.
 
 The selection is aligned to the canvas time/frequency coordinates and its time
-bounds are shown in alignment with the timeline. The Inspector displays the
-selection's start/end time and minimum/maximum frequency. Track and observation
+bounds are shown in alignment with the timeline. Drag inside the active region
+to move it; drag its left, right, top, or bottom edge to resize that edge; drag
+a corner to resize two adjoining edges. Small cyan handles and resize/move
+cursors communicate the available targets.
+
+Edits update the same active selection continuously, remain within the canvas
+plot, and preserve the selection's dimensions when moved. The Inspector updates
+during the gesture with start/end time, duration, minimum/maximum frequency,
+and frequency range. Extraction and region transforms use the edited bounds
+without requiring the selection to be recreated. Track and observation
 intersection counts may be shown when available; otherwise show a TODO
 placeholder.
-
-Future-capable editing should allow moving the whole selection, resizing each
-edge, and resizing from any corner. Initial delivery may implement selection
-creation and clearing without editing handles.
 
 ## Extract a Region
 
@@ -240,9 +237,8 @@ Bell Attack
 When a region exists, pressing `X` follows the Extract Region path and creates
 a reusable material. No additional confirmation is required.
 
-When no region exists, `X` follows the Extract Frame path and uses the current
-playhead position. Frame materialization is not currently supported, so the
-UI reports the limitation and creates no material.
+When no region exists, `X` extracts a persistent frame at the current playhead
+position from the active temporal material.
 
 Example:
 
@@ -277,10 +273,10 @@ Current dialog defaults and constraints:
   and uses a fixed 100-cent tolerance.
 - Harmonic Stretch requires positive fundamental frequency and ratio.
 
-Without a region, the context menu offers Extract Frame (disabled), Mark Frame,
-Freeze, and Properties. Extract Frame remains unavailable until backend frame
-materialization exists. Freeze currently shows a temporary visual overlay only;
-audio audition is not yet available.
+Without a region, the context menu offers Mark Frame, Freeze, Extract Frame,
+and Properties. For a selected static frame, the Inspector offers the same
+three transforms for the whole frame without a region. Freeze currently shows a
+temporary visual overlay only; audio audition is not yet available.
 
 ---
 

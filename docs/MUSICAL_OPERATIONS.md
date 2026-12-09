@@ -157,8 +157,10 @@ exposed by the dialog.
 
 The UI's `freeze_material` command evaluates the frame nearest the playhead
 through the existing Freeze evaluator and renders a transient canvas overlay.
-It does not persist the Freeze node or produce audio. Extracted Frame
-materialization remains unsupported.
+It does not persist the Freeze node or produce audio. Extract Frame separately
+persists a marked Freeze node as a zero-duration material, retaining its input,
+resolved frame time and name without duplicating observations. Static materials
+can use the same frequency, scale and harmonic transforms without a region.
 
 ---
 

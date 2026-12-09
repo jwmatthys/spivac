@@ -249,18 +249,24 @@ The active selection is shown with a cyan outline and subtle translucent fill,
 visually distinct from material trajectories. Its horizontal bounds use the
 same time coordinate system as the canvas and timeline.
 
-Selection editing should support moving the complete rectangle, resizing each
-of its four edges, and resizing from any corner. Edge and corner editing are
-future-capable requirements; the initial implementation may provide creation
-and clearing only.
+Drag inside the selection to move it. Drag any of the four edge handles to
+resize that edge, or any of the four corner handles to resize two adjoining
+edges. Handles use small, dark-filled cyan markers and appear only for an
+active selection. Hovering a move area, edge, or corner changes the cursor to
+communicate the available interaction.
+
+Movement and resizing update the active selection continuously, preserving its
+shape when moved and keeping it inside the plot bounds when edited. The same
+selection state drives the canvas, timeline, Inspector, extraction, and region
+transform operations; editing does not create a separate selection object.
 
 Press `Esc` to clear the active region selection. At most one region selection
 may be active.
 
-When a selection exists, the Inspector displays Selection, Start Time, End
-Time, Min Frequency, and Max Frequency. Show Tracks Intersecting and
-Observations Intersecting when those values are available; otherwise display
-TODO placeholders.
+When a selection exists, the Inspector updates while it is edited and displays
+Start Time, End Time, Duration, Min Frequency, Max Frequency, and Frequency
+Range. Show Tracks Intersecting and Observations Intersecting when those values
+are available; otherwise display TODO placeholders.
 
 ### Visual Priority
 
@@ -440,9 +446,10 @@ X
 When no region selection exists, creates a persistent material from the
 current frame.
 
-**Current limitation:** frame materialization is not implemented. The context
-menu item is disabled, and pressing `X` with no active region reports this
-limitation rather than creating a substitute material.
+The nearest analysis frame is resolved at the playhead (earlier on a tie) and
+saved as a graph-backed static material. It survives saving and reopening a
+workspace. The material represents a zero-duration spectral state; its canvas
+uses a display-only time window. The Inspector shows the resolved frame time.
 
 Example:
 
@@ -490,15 +497,16 @@ Clear Selection
 Without a region:
 
 ```text
-Extract Frame         (unavailable)
 Mark Frame
 Freeze
+Extract Frame
 ──────────────────────
 Properties
 ```
 
 The context menu and Inspector expose the same region transformation actions.
-Region-only actions cannot be activated without a selection. `Properties`
+The Inspector also offers these transforms for an entire static frame without
+a region selection. Extract Frame requires a temporal source. `Properties`
 shows the Inspector. `Freeze` displays the evaluated frame as a temporary
 canvas overlay; sound audition remains unavailable.
 

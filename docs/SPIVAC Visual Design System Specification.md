@@ -235,9 +235,12 @@ Selection geometry stays aligned with the canvas axes and corresponding time
 bounds on the timeline. Selection appears immediately on pointer release;
 do not use a flashing marquee or require confirmation.
 
-Future-capable editing includes moving the entire rectangle, resizing any
-edge, and resizing from any corner. Handles should remain clear and restrained
-so the spectrum stays visually dominant.
+An active selection has small dark-filled cyan handles at its corners and edge
+centers. Hover feedback brightens the selection slightly and uses move,
+horizontal-resize, vertical-resize, or diagonal-resize cursors as appropriate.
+Keep handles visible but restrained so the spectrum stays visually dominant.
+Dragging inside the rectangle moves it; dragging an edge or corner resizes it.
+Clamp edits to the plot bounds and keep the rectangle valid.
 
 ---
 

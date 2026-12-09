@@ -10,7 +10,9 @@ export type MaterialSummary = {
   durationSeconds: number
   trackCount: number
   observationCount: number | null
+  frameTimeSeconds: number | null
   creationMethod: string
+  createdFrom: string[]
   provenance: string[]
 }
 
@@ -34,6 +36,7 @@ export type ViewFrame = {
 }
 
 export type MaterialView = {
+  isStatic: boolean
   timeStartSeconds: number
   timeEndSeconds: number
   durationSeconds: number
@@ -95,6 +98,9 @@ export const extractRegion = (
     ...bounds,
   })
 
+export const extractFrame = (materialId: string, requestedSeconds: number) =>
+  invoke<ExtractionResult>('extract_frame', { materialId, requestedSeconds })
+
 export const applyRegionOperation = (
   materialId: string,
   selection: {
@@ -102,7 +108,7 @@ export const applyRegionOperation = (
     timeEndSeconds: number
     minFrequencyHz: number
     maxFrequencyHz: number
-  },
+  } | null,
   operation: RegionOperation,
 ) =>
   invoke<ExtractionResult>('apply_region_operation', {

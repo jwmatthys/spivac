@@ -5,6 +5,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { message, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import {
   applyRegionOperation,
+  extractFrame,
   extractRegion,
   freezeMaterial,
   getMaterialView,
@@ -37,7 +38,23 @@ type RegionSelection = {
   maxFrequencyHz: number
 }
 type CanvasPoint = { x: number; y: number; clientX: number; clientY: number }
-type SelectionDrag = { pointerId: number; start: CanvasPoint; moved: boolean }
+type SelectionHandle =
+  | 'move'
+  | 'left'
+  | 'right'
+  | 'top'
+  | 'bottom'
+  | 'top-left'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-right'
+type SelectionDrag = {
+  pointerId: number
+  start: CanvasPoint
+  moved: boolean
+  handle: SelectionHandle | null
+  originalSelection: RegionSelection | null
+}
 type Track = {
   id: string
   points: Array<{ timeSeconds: number; frequencyHz: number; amplitude: number }>
@@ -78,6 +95,8 @@ const PLOT_LEFT = 85
 const PLOT_RIGHT = 980
 const PLOT_TOP = 40
 const PLOT_BOTTOM = 510
+const MIN_SELECTION_SIZE = 12
+const SELECTION_HANDLE_HIT_RADIUS = 5
 const layerGroups: Array<{ label: string; layers: Array<{ key: LayerKey; label: string }> }> = [
   {
     label: 'Composer Layers',
@@ -133,9 +152,8 @@ const operationDescriptors: Record<OperationId, OperationDescriptor> = {
     id: 'extract_frame',
     label: 'Extract Frame',
     requiresSelection: false,
-    available: false,
+    available: true,
     handler: 'extract_frame',
-    unavailableReason: 'Frame materialization is not implemented.',
   },
   mark_frame: { id: 'mark_frame', label: 'Mark Frame', requiresSelection: false, available: true, handler: 'mark_frame' },
   freeze: { id: 'freeze', label: 'Freeze', requiresSelection: false, available: true, handler: 'freeze' },
@@ -148,7 +166,7 @@ const regionContextGroups: OperationId[][] = [
   ['properties', 'clear_selection'],
 ]
 const noRegionContextGroups: OperationId[][] = [
-  ['extract_frame', 'mark_frame', 'freeze'],
+  ['mark_frame', 'freeze', 'extract_frame'],
   ['properties'],
 ]
 const inspectorRegionOperations: OperationId[] = [
@@ -174,9 +192,10 @@ function tracksFromView(view: MaterialView | undefined): Track[] {
   if (!view) return []
   const grouped = new Map<string, Track>()
   for (const frame of view.frames) {
-    for (const observation of frame.observations) {
-      if (!observation.trackId) continue
-      const track = grouped.get(observation.trackId) ?? {
+    for (const [index, observation] of frame.observations.entries()) {
+      if (!observation.trackId && !view.isStatic) continue
+      const key = view.isStatic ? `frame-${index}` : observation.trackId!
+      const track = grouped.get(key) ?? {
         id: `track-${grouped.size + 1}`,
         points: [],
       }
@@ -185,7 +204,7 @@ function tracksFromView(view: MaterialView | undefined): Track[] {
         frequencyHz: observation.frequencyHz,
         amplitude: observation.amplitude,
       })
-      grouped.set(observation.trackId, track)
+      grouped.set(key, track)
     }
   }
   return [...grouped.values()].map((track) => ({
@@ -218,14 +237,13 @@ function selectionFromPoints(
   minFrequencyHz: number,
   maxFrequencyHz: number,
 ): RegionSelection {
-  const minimumSize = 4
   function boundedRange(first: number, second: number, min: number, max: number) {
     let lower = Math.max(min, Math.min(first, second))
     let upper = Math.min(max, Math.max(first, second))
-    if (upper - lower < minimumSize) {
+    if (upper - lower < MIN_SELECTION_SIZE) {
       const center = (lower + upper) / 2
-      lower = Math.max(min, Math.min(center - minimumSize / 2, max - minimumSize))
-      upper = lower + minimumSize
+      lower = Math.max(min, Math.min(center - MIN_SELECTION_SIZE / 2, max - MIN_SELECTION_SIZE))
+      upper = lower + MIN_SELECTION_SIZE
     }
     return [lower, upper] as const
   }
@@ -257,6 +275,114 @@ function selectionGeometry(
   return { x, y, width: right - x, height: bottom - y }
 }
 
+function selectionFromGeometry(
+  geometry: { x: number; y: number; width: number; height: number },
+  timeStartSeconds: number,
+  timeEndSeconds: number,
+  minFrequencyHz: number,
+  maxFrequencyHz: number,
+): RegionSelection {
+  const timeDuration = Math.max(timeEndSeconds - timeStartSeconds, 0.001)
+  return {
+    timeStartSeconds:
+      timeStartSeconds + ((geometry.x - PLOT_LEFT) / (PLOT_RIGHT - PLOT_LEFT)) * timeDuration,
+    timeEndSeconds:
+      timeStartSeconds + ((geometry.x + geometry.width - PLOT_LEFT) / (PLOT_RIGHT - PLOT_LEFT)) * timeDuration,
+    minFrequencyHz: frequencyFromY(geometry.y + geometry.height, minFrequencyHz, maxFrequencyHz),
+    maxFrequencyHz: frequencyFromY(geometry.y, minFrequencyHz, maxFrequencyHz),
+  }
+}
+
+function selectionHandleAt(
+  point: Pick<CanvasPoint, 'x' | 'y'>,
+  geometry: { x: number; y: number; width: number; height: number },
+): SelectionHandle | null {
+  const radius = SELECTION_HANDLE_HIT_RADIUS
+  const right = geometry.x + geometry.width
+  const bottom = geometry.y + geometry.height
+  const nearLeft = Math.abs(point.x - geometry.x) <= radius
+  const nearRight = Math.abs(point.x - right) <= radius
+  const nearTop = Math.abs(point.y - geometry.y) <= radius
+  const nearBottom = Math.abs(point.y - bottom) <= radius
+  const alongX = point.x >= geometry.x + radius && point.x <= right - radius
+  const alongY = point.y >= geometry.y + radius && point.y <= bottom - radius
+
+  if (nearLeft && nearTop) return 'top-left'
+  if (nearRight && nearTop) return 'top-right'
+  if (nearLeft && nearBottom) return 'bottom-left'
+  if (nearRight && nearBottom) return 'bottom-right'
+  if (nearLeft && alongY) return 'left'
+  if (nearRight && alongY) return 'right'
+  if (nearTop && alongX) return 'top'
+  if (nearBottom && alongX) return 'bottom'
+  if (point.x >= geometry.x && point.x <= right && point.y >= geometry.y && point.y <= bottom) {
+    return 'move'
+  }
+  return null
+}
+
+function selectionHandlePoints(geometry: { x: number; y: number; width: number; height: number }) {
+  const middleX = geometry.x + geometry.width / 2
+  const middleY = geometry.y + geometry.height / 2
+  const right = geometry.x + geometry.width
+  const bottom = geometry.y + geometry.height
+  return [
+    { handle: 'top-left' as const, x: geometry.x, y: geometry.y },
+    { handle: 'top' as const, x: middleX, y: geometry.y },
+    { handle: 'top-right' as const, x: right, y: geometry.y },
+    { handle: 'right' as const, x: right, y: middleY },
+    { handle: 'bottom-right' as const, x: right, y: bottom },
+    { handle: 'bottom' as const, x: middleX, y: bottom },
+    { handle: 'bottom-left' as const, x: geometry.x, y: bottom },
+    { handle: 'left' as const, x: geometry.x, y: middleY },
+  ]
+}
+
+function selectionAfterDrag(
+  original: RegionSelection,
+  handle: SelectionHandle,
+  start: CanvasPoint,
+  end: CanvasPoint,
+  timeStartSeconds: number,
+  timeEndSeconds: number,
+  minFrequencyHz: number,
+  maxFrequencyHz: number,
+): RegionSelection {
+  const originalGeometry = selectionGeometry(
+    original,
+    timeStartSeconds,
+    timeEndSeconds,
+    minFrequencyHz,
+    maxFrequencyHz,
+  )
+  let left = originalGeometry.x
+  let right = left + originalGeometry.width
+  let top = originalGeometry.y
+  let bottom = top + originalGeometry.height
+
+  if (handle === 'move') {
+    const width = right - left
+    const height = bottom - top
+    left = Math.max(PLOT_LEFT, Math.min(PLOT_RIGHT - width, left + end.x - start.x))
+    top = Math.max(PLOT_TOP, Math.min(PLOT_BOTTOM - height, top + end.y - start.y))
+    right = left + width
+    bottom = top + height
+  } else {
+    if (handle.includes('left')) left = Math.max(PLOT_LEFT, Math.min(end.x, right - MIN_SELECTION_SIZE))
+    if (handle.includes('right')) right = Math.min(PLOT_RIGHT, Math.max(end.x, left + MIN_SELECTION_SIZE))
+    if (handle.includes('top')) top = Math.max(PLOT_TOP, Math.min(end.y, bottom - MIN_SELECTION_SIZE))
+    if (handle.includes('bottom')) bottom = Math.min(PLOT_BOTTOM, Math.max(end.y, top + MIN_SELECTION_SIZE))
+  }
+
+  return selectionFromGeometry(
+    { x: left, y: top, width: right - left, height: bottom - top },
+    timeStartSeconds,
+    timeEndSeconds,
+    minFrequencyHz,
+    maxFrequencyHz,
+  )
+}
+
 function pitchName(frequencyHz: number) {
   const midi = 69 + 12 * Math.log2(frequencyHz / 440)
   const nearestMidi = Math.round(midi)
@@ -286,6 +412,7 @@ function materialGlyph(category: MaterialCategory) {
 }
 
 function materialCreatedFrom(material: MaterialSummary) {
+  if (material.createdFrom?.length) return material.createdFrom.join(', ')
   const lastProvenanceStep = material.provenance[material.provenance.length - 1]
   const parents = lastProvenanceStep === material.creationMethod
     ? material.provenance.slice(0, -1)
@@ -309,6 +436,7 @@ function App() {
   const [hoveredTrack, setHoveredTrack] = useState<HoveredTrack | null>(null)
   const [regionSelection, setRegionSelection] = useState<RegionSelection | null>(null)
   const [selectionPreview, setSelectionPreview] = useState<RegionSelection | null>(null)
+  const [selectionHover, setSelectionHover] = useState<SelectionHandle | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [transformDialog, setTransformDialog] = useState<TransformDialogId | null>(null)
   const [frequencyMode, setFrequencyMode] = useState<'additive' | 'multiplicative' | 'exponential'>('additive')
@@ -332,8 +460,9 @@ function App() {
     (material) => referenceIds.includes(material.id) && material.id !== activeMaterial?.id,
   )
   const activeTracks = tracksFromView(activeView)
-  const timeStart = activeView?.timeStartSeconds ?? 0
-  const timeEnd = activeView?.timeEndSeconds ?? (activeMaterial?.durationSeconds ?? 0)
+  // Give zero-duration material a display-only time window; its stored duration remains zero.
+  const timeStart = activeView?.isStatic ? Math.max(0, activeView.timeStartSeconds - 0.5) : (activeView?.timeStartSeconds ?? 0)
+  const timeEnd = activeView?.isStatic ? timeStart + 1 : (activeView?.timeEndSeconds ?? (activeMaterial?.durationSeconds ?? 0))
   const timeDuration = Math.max(timeEnd - timeStart, 0.001)
   const minFrequency = activeView?.minFrequencyHz ?? 20
   const maxFrequency = activeView?.maxFrequencyHz ?? 20_000
@@ -341,6 +470,15 @@ function App() {
   const selectedGeometry = displayedSelection
     ? selectionGeometry(displayedSelection, timeStart, timeEnd, minFrequency, maxFrequency)
     : null
+  const activeSelectionGeometry = regionSelection
+    ? selectionGeometry(regionSelection, timeStart, timeEnd, minFrequency, maxFrequency)
+    : null
+  const selectionCursor = selectionDrag.current?.handle ?? selectionHover
+  const selectionEditClass = selectionDrag.current?.handle === 'move'
+    ? 'is-moving'
+    : selectionDrag.current?.handle
+      ? 'is-resizing'
+      : ''
   const playheadPosition = `calc(8.5% + ${playhead * 89.5}%)`
 
   function announce(message: string) {
@@ -356,6 +494,7 @@ function App() {
     setHoveredTrack(null)
     setRegionSelection(null)
     setSelectionPreview(null)
+    setSelectionHover(null)
     setContextMenu(null)
     setFrozenView(null)
     setFrozenAt(null)
@@ -367,6 +506,7 @@ function App() {
       const view = await getMaterialView(materialId)
       if (request === viewRequest.current) {
         setActiveView(view)
+        if (view.isStatic) setPlayhead(view.timeStartSeconds - Math.max(0, view.timeStartSeconds - 0.5))
         return true
       }
     } catch (error) {
@@ -565,7 +705,17 @@ function App() {
     if (!activeView || event.button !== 0 || !event.isPrimary) return
     const point = canvasPoint(event)
     if (point.x < PLOT_LEFT || point.x > PLOT_RIGHT || point.y < PLOT_TOP || point.y > PLOT_BOTTOM) return
-    selectionDrag.current = { pointerId: event.pointerId, start: point, moved: false }
+    const handle = activeSelectionGeometry
+      ? selectionHandleAt(point, activeSelectionGeometry)
+      : null
+    selectionDrag.current = {
+      pointerId: event.pointerId,
+      start: point,
+      moved: false,
+      handle,
+      originalSelection: handle ? regionSelection : null,
+    }
+    setSelectionHover(handle)
     setSelectionPreview(null)
     setHoveredTrack(null)
     event.currentTarget.setPointerCapture(event.pointerId)
@@ -574,8 +724,31 @@ function App() {
 
   function moveCanvasPointer(event: ReactPointerEvent<SVGSVGElement>) {
     const drag = selectionDrag.current
-    if (!drag || drag.pointerId !== event.pointerId) return
     const point = canvasPoint(event)
+    if (!drag || drag.pointerId !== event.pointerId) {
+      setSelectionHover(
+        activeSelectionGeometry ? selectionHandleAt(point, activeSelectionGeometry) : null,
+      )
+      return
+    }
+    if (drag.handle && drag.originalSelection) {
+      if (Math.hypot(point.x - drag.start.x, point.y - drag.start.y) >= 1) {
+        drag.moved = true
+        setRegionSelection(
+          selectionAfterDrag(
+            drag.originalSelection,
+            drag.handle,
+            drag.start,
+            point,
+            timeStart,
+            timeEnd,
+            minFrequency,
+            maxFrequency,
+          ),
+        )
+      }
+      return
+    }
     if (Math.hypot(point.clientX - drag.start.clientX, point.clientY - drag.start.clientY) >= 5) {
       drag.moved = true
       setSelectionPreview(
@@ -590,10 +763,30 @@ function App() {
     const point = canvasPoint(event)
     selectionDrag.current = null
     setSelectionPreview(null)
+    if (drag.handle && drag.originalSelection) {
+      if (drag.moved) {
+        setRegionSelection(
+          selectionAfterDrag(
+            drag.originalSelection,
+            drag.handle,
+            drag.start,
+            point,
+            timeStart,
+            timeEnd,
+            minFrequency,
+            maxFrequency,
+          ),
+        )
+      }
+      setSelectionHover(drag.handle)
+      setContextMenu(null)
+      return
+    }
     if (drag.moved) {
       setRegionSelection(
         selectionFromPoints(drag.start, point, timeStart, timeEnd, minFrequency, maxFrequency),
       )
+      setSelectionHover(null)
       setContextMenu(null)
       announce('Region selected. Press X to extract.')
     } else {
@@ -602,12 +795,15 @@ function App() {
   }
 
   function cancelCanvasPointer(event: ReactPointerEvent<SVGSVGElement>) {
-    if (selectionDrag.current?.pointerId !== event.pointerId) return
+    const drag = selectionDrag.current
+    if (drag?.pointerId !== event.pointerId) return
     selectionDrag.current = null
     setSelectionPreview(null)
+    if (drag.originalSelection) setRegionSelection(drag.originalSelection)
+    setSelectionHover(null)
   }
 
-  function updateHoveredTrack(event: ReactPointerEvent<SVGPathElement>, track: Track) {
+  function updateHoveredTrack(event: ReactPointerEvent<SVGElement>, track: Track) {
     const bounds = event.currentTarget.ownerSVGElement?.getBoundingClientRect()
     if (!bounds) return
     const x = ((event.clientX - bounds.left) / bounds.width) * 1000
@@ -637,6 +833,22 @@ function App() {
       announce(`Extracted ${extracted?.name ?? 'region'}.`)
     } catch (error) {
       announce(`Region extraction failed: ${String(error)}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function extractCurrentFrame() {
+    if (!activeMaterial || !activeView || busy) return
+    try {
+      setBusy(true)
+      const result = await extractFrame(activeMaterial.id, timeAtPlayhead)
+      setOverview(result.overview)
+      if (await loadMaterial(result.materialId, result.overview)) {
+        announce(`Extracted ${result.overview.materials.find((material) => material.id === result.materialId)?.name ?? 'frame'}.`)
+      }
+    } catch (error) {
+      announce(`Frame extraction failed: ${String(error)}`)
     } finally {
       setBusy(false)
     }
@@ -682,12 +894,9 @@ function App() {
     setContextMenu(null)
     if (!operation.available) {
       announce(operation.unavailableReason ?? 'Operation not yet implemented.')
-      if (operation.handler === 'extract_frame') {
-        // TODO: Add frame materialization as described in MUSICAL_OPERATIONS.md.
-      }
       return
     }
-    if (operation.requiresSelection && !regionSelection) {
+    if (operation.requiresSelection && !regionSelection && !(activeView?.isStatic && inspectorRegionOperations.includes(id))) {
       announce('Select a region before using this operation.')
       return
     }
@@ -720,15 +929,17 @@ function App() {
       case 'clear_selection':
         setRegionSelection(null)
         setSelectionPreview(null)
+        setSelectionHover(null)
         announce('Region selection cleared.')
         break
       case 'extract_frame':
+        void extractCurrentFrame()
         break
     }
   }
 
   async function applyTransform() {
-    if (!activeMaterial || !regionSelection || !transformDialog || busy) return
+    if (!activeMaterial || (!regionSelection && !activeView?.isStatic) || !transformDialog || busy) return
     let operation: RegionOperation
     if (transformDialog === 'frequency_transform') {
       const amount = Number(frequencyAmount)
@@ -789,6 +1000,7 @@ function App() {
         selectionDrag.current = null
         setSelectionPreview(null)
         setRegionSelection(null)
+        setSelectionHover(null)
         announce('Region selection cleared.')
       }
       return
@@ -872,7 +1084,7 @@ function App() {
     material.id,
     referenceColors[index % referenceColors.length],
   ]))
-  const timeAtPlayhead = timeStart + playhead * timeDuration
+  const timeAtPlayhead = activeView?.isStatic ? activeView.timeStartSeconds : timeStart + playhead * timeDuration
 
   return (
     <div className="app-shell">
@@ -1058,7 +1270,7 @@ function App() {
             <div className="canvas-plot" onContextMenu={showContextMenu}>
               {activeView ? (
                 <svg
-                  className="spectral-svg"
+                  className={`spectral-svg${selectionCursor ? ` selection-cursor-${selectionCursor}` : ''}`}
                   viewBox="0 0 1000 560"
                   preserveAspectRatio="none"
                   role="img"
@@ -1067,6 +1279,7 @@ function App() {
                   onPointerMove={moveCanvasPointer}
                   onPointerUp={finishCanvasPointer}
                   onPointerCancel={cancelCanvasPointer}
+                  onPointerLeave={() => setSelectionHover(null)}
                 >
                   <defs>
                     <linearGradient id="active-track-glow" x1="0" x2="0" y1="0" y2="1">
@@ -1114,7 +1327,11 @@ function App() {
                       return (
                         <g key={material.id} className="reference-tracks">
                           {tracksFromView(view).map((track) => (
-                            <path key={track.id} d={trackPath(track, minFrequency, maxFrequency, timeStart, timeEnd)}
+                            track.points.length === 1 ? (
+                              <circle key={track.id} cx={PLOT_LEFT + ((track.points[0].timeSeconds - timeStart) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)}
+                                cy={frequencyToY(track.points[0].frequencyHz, minFrequency, maxFrequency)}
+                                r="3" fill={referenceById.get(material.id)} fillOpacity="0.25" />
+                            ) : <path key={track.id} d={trackPath(track, minFrequency, maxFrequency, timeStart, timeEnd)}
                               fill="none" stroke={referenceById.get(material.id)} strokeWidth="1.5" strokeOpacity="0.25"
                               strokeLinecap="round" vectorEffect="non-scaling-stroke" />
                           ))}
@@ -1126,6 +1343,12 @@ function App() {
                       const first = track.points[0]
                       return (
                         <g key={track.id}>
+                          {track.points.length === 1 && (
+                            <circle cx={PLOT_LEFT + ((first.timeSeconds - timeStart) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)}
+                              cy={frequencyToY(first.frequencyHz, minFrequency, maxFrequency)}
+                              r="4" fill={hoveredTrack?.track.id === track.id ? '#f5fbfc' : '#78d8ed'}
+                              onPointerMove={(event) => updateHoveredTrack(event, track)} onPointerLeave={() => setHoveredTrack(null)} />
+                          )}
                           <path d={d} fill="none" stroke={hoveredTrack?.track.id === track.id ? '#f5fbfc' : '#78d8ed'}
                             strokeWidth={hoveredTrack?.track.id === track.id ? '2.7' : '1.8'} strokeOpacity="0.94"
                             strokeLinecap="round" vectorEffect="non-scaling-stroke" />
@@ -1146,7 +1369,7 @@ function App() {
                         </g>
                       )
                     })}
-                    {layers.observationPoints && activeView.frames.flatMap((frame) => frame.observations
+                    {layers.observationPoints && !activeView.isStatic && activeView.frames.flatMap((frame) => frame.observations
                       .filter((observation) => !observation.trackId)
                       .map((observation, index) => (
                         <circle key={`${frame.timeSeconds}-${index}`} className="observation-point"
@@ -1160,10 +1383,24 @@ function App() {
                           cy={frequencyToY(observation.frequencyHz, minFrequency, maxFrequency)} r="4" />
                       )))}
                     {selectedGeometry && (
-                      <rect className="region-selection" x={selectedGeometry.x} y={selectedGeometry.y}
-                        width={selectedGeometry.width} height={selectedGeometry.height} pointerEvents="none" />
+                      <g
+                        className={[
+                          'region-selection-group',
+                          selectionHover && 'is-hovered',
+                          selectionEditClass,
+                        ].filter(Boolean).join(' ')}
+                        pointerEvents="none"
+                      >
+                        <rect className="region-selection" x={selectedGeometry.x} y={selectedGeometry.y}
+                          width={selectedGeometry.width} height={selectedGeometry.height} />
+                        {regionSelection && !selectionPreview && selectionHandlePoints(selectedGeometry).map(({ handle, x, y }) => (
+                          <circle key={handle}
+                            className={`region-selection-handle${selectionHover === handle ? ' is-hovered' : ''}`}
+                            cx={x} cy={y} r="4" />
+                        ))}
+                      </g>
                     )}
-                    <line className="canvas-playhead"
+                    <line className="canvas-playhead" pointerEvents="none"
                       x1={PLOT_LEFT + playhead * (PLOT_RIGHT - PLOT_LEFT)}
                       x2={PLOT_LEFT + playhead * (PLOT_RIGHT - PLOT_LEFT)} y1={PLOT_TOP} y2={PLOT_BOTTOM} />
                   </g>
@@ -1237,8 +1474,10 @@ function App() {
                         <span className="eyebrow">SELECTION</span>
                         <MetadataRow label="Start Time" value={`${regionSelection.timeStartSeconds.toFixed(2)} s`} />
                         <MetadataRow label="End Time" value={`${regionSelection.timeEndSeconds.toFixed(2)} s`} />
+                        <MetadataRow label="Duration" value={`${(regionSelection.timeEndSeconds - regionSelection.timeStartSeconds).toFixed(2)} s`} />
                         <MetadataRow label="Min Frequency" value={`${regionSelection.minFrequencyHz.toFixed(1)} Hz`} />
                         <MetadataRow label="Max Frequency" value={`${regionSelection.maxFrequencyHz.toFixed(1)} Hz`} />
+                        <MetadataRow label="Frequency Range" value={`${(regionSelection.maxFrequencyHz - regionSelection.minFrequencyHz).toFixed(1)} Hz`} />
                         <MetadataRow label="Tracks Intersecting" value="Not available" />
                         <MetadataRow label="Observations Intersecting" value="Not available" />
                         <div className="available-operations">
@@ -1257,6 +1496,17 @@ function App() {
                       </div>
                     </>
                   )}
+                  {!regionSelection && activeView?.isStatic && (
+                    <div className="available-operations">
+                      <span className="eyebrow">AVAILABLE OPERATIONS</span>
+                      {inspectorRegionOperations.map((id) => (
+                        <button key={id} className="inspector-operation-button" disabled={busy}
+                          onClick={() => runOperation(id)}>
+                          {operationDescriptors[id].label}<span aria-hidden="true">›</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <div className="inspector-divider" />
                   <div className="metadata-section">
                     <span className="eyebrow">MATERIAL DETAILS</span>
@@ -1264,6 +1514,7 @@ function App() {
                     <MetadataRow label="Creation Method" value={activeMaterial.creationMethod} />
                     <MetadataRow label="Source Material" value={activeMaterial.sourceName} />
                     <MetadataRow label="Created From" value={materialCreatedFrom(activeMaterial)} />
+                    {activeMaterial.frameTimeSeconds != null && <MetadataRow label="Frame Time" value={`${activeMaterial.frameTimeSeconds.toFixed(3)} s`} />}
                     <MetadataRow label="Duration" value={`${(activeView?.durationSeconds ?? activeMaterial.durationSeconds).toFixed(2)} s`} />
                     <MetadataRow label="Track Count" value={String(activeView?.trackCount ?? activeMaterial.trackCount)} />
                     <MetadataRow label="Observation Count" value={activeView ? String(activeView.observationCount) : activeMaterial.observationCount === null ? 'Load to evaluate' : String(activeMaterial.observationCount)} />

@@ -32,6 +32,7 @@ fn main() {
             ui::save_session_as,
             ui::get_material_view,
             ui::extract_region,
+            ui::extract_frame,
             ui::apply_region_operation,
             ui::freeze_material,
         ])

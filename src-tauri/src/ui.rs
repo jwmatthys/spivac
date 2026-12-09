@@ -53,13 +53,16 @@ pub struct MaterialSummary {
     pub duration_seconds: f64,
     pub track_count: usize,
     pub observation_count: Option<usize>,
+    pub frame_time_seconds: Option<f64>,
     pub creation_method: String,
+    pub created_from: Vec<String>,
     pub provenance: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaterialView {
+    pub is_static: bool,
     pub time_start_seconds: f64,
     pub time_end_seconds: f64,
     pub duration_seconds: f64,
@@ -195,7 +198,7 @@ pub fn get_material_view(
 #[tauri::command]
 pub fn apply_region_operation(
     material_id: String,
-    selection: RegionBounds,
+    selection: Option<RegionBounds>,
     operation: RegionOperation,
     state: State<'_, UiState>,
 ) -> Result<ExtractionResult, String> {
@@ -217,9 +220,39 @@ pub fn freeze_material(
     let open = guard.as_ref().ok_or("no session is open")?;
     let mut session = open.loaded.session.clone();
     let input_node = resolve_material_node(&mut session, &material_id).map_err(display_error)?;
+    let freeze_node_id = add_freeze_node(
+        &open.loaded,
+        &mut session,
+        input_node,
+        requested_seconds,
+        None,
+    )?;
     let stores = analysis_stores(&open.loaded, &session).map_err(display_error)?;
+    let mut evaluator = Evaluator::new(&session, stores).map_err(display_error)?;
+    let view = evaluator.evaluate(&freeze_node_id).map_err(display_error)?;
+    Ok(adapt_view(&view))
+}
+
+fn add_freeze_node(
+    loaded: &LoadedSession,
+    session: &mut Session,
+    input_node: NodeId,
+    requested_seconds: f64,
+    name: Option<String>,
+) -> Result<NodeId, String> {
+    if !requested_seconds.is_finite() || requested_seconds < 0.0 {
+        return Err("frame time must be finite and non-negative".into());
+    }
+    if !session
+        .nodes
+        .iter()
+        .any(|node| node.id == input_node && node.output_kind == MaterialKind::Temporal)
+    {
+        return Err("frame extraction requires a temporal material".into());
+    }
+    let stores = analysis_stores(loaded, session).map_err(display_error)?;
     let frame = {
-        let mut evaluator = Evaluator::new(&session, stores).map_err(display_error)?;
+        let mut evaluator = Evaluator::new(session, stores).map_err(display_error)?;
         evaluator
             .evaluate(&input_node)
             .map_err(display_error)?
@@ -236,6 +269,10 @@ pub fn freeze_material(
             .ok_or_else(|| "cannot freeze a material with no frames".to_owned())?
     };
     let freeze_node_id = NodeId::generate();
+    let mut extensions = Extensions::new();
+    if let Some(name) = name {
+        extensions.insert("spivac.ui.frame_name".into(), serde_json::json!(name));
+    }
     session.nodes.push(TransformationNode {
         id: freeze_node_id.clone(),
         kind_version: 1,
@@ -249,12 +286,69 @@ pub fn freeze_material(
             resolution: FreezeResolution::NearestEarlierOnTie,
             extensions: Extensions::new(),
         },
-        extensions: Extensions::new(),
+        extensions,
     });
-    let stores = analysis_stores(&open.loaded, &session).map_err(display_error)?;
-    let mut evaluator = Evaluator::new(&session, stores).map_err(display_error)?;
-    let view = evaluator.evaluate(&freeze_node_id).map_err(display_error)?;
-    Ok(adapt_view(&view))
+    Ok(freeze_node_id)
+}
+
+#[tauri::command]
+pub fn extract_frame(
+    material_id: String,
+    requested_seconds: f64,
+    state: State<'_, UiState>,
+) -> Result<ExtractionResult, String> {
+    let mut guard = state.0.lock().map_err(display_error)?;
+    let open = guard.as_mut().ok_or("no session is open")?;
+    extract_frame_from_open_session(open, &material_id, requested_seconds)
+}
+
+fn extract_frame_from_open_session(
+    open: &mut OpenSession,
+    material_id: &str,
+    requested_seconds: f64,
+) -> Result<ExtractionResult, String> {
+    let mut session = open.loaded.session.clone();
+    let input = resolve_material_node(&mut session, material_id).map_err(display_error)?;
+    // Choose the first unused name from the persisted catalog, including renamed materials.
+    let existing_names: BTreeSet<_> =
+        session_overview(&open.loaded, &open.path, open.temporary_directory.is_none())
+            .map_err(display_error)?
+            .materials
+            .into_iter()
+            .map(|material| material.name)
+            .collect();
+    let name = (1..)
+        .map(|number| format!("Extracted Frame {number:02}"))
+        .find(|candidate| !existing_names.contains(candidate))
+        .ok_or("could not allocate a frame name")?;
+    let target = add_freeze_node(
+        &open.loaded,
+        &mut session,
+        input,
+        requested_seconds,
+        Some(name.clone()),
+    )?;
+    evaluate_material(&open.loaded, &session, &target)?;
+    let now = chrono::Utc::now().fixed_offset();
+    session.session.modified_at = now;
+    advance_workspace_revision(
+        &mut session,
+        "extract_frame",
+        format!("Extract {name}"),
+        now,
+        |_| {},
+    )
+    .map_err(display_error)?;
+    session.validate().map_err(display_error)?;
+    save(&open.path, &session, &open.loaded.assets()).map_err(display_error)?;
+    let loaded = LoadedSession::open(&open.path).map_err(display_error)?;
+    let overview = session_overview(&loaded, &open.path, open.temporary_directory.is_none())
+        .map_err(display_error)?;
+    open.loaded = loaded;
+    Ok(ExtractionResult {
+        overview,
+        material_id: format!("node:{target}"),
+    })
 }
 
 #[tauri::command]
@@ -288,14 +382,23 @@ fn extract_region_from_open_session(
 ) -> Result<ExtractionResult, String> {
     let mut session = open.loaded.session.clone();
     let input_node = resolve_material_node(&mut session, material_id).map_err(display_error)?;
+    let input_kind = session
+        .nodes
+        .iter()
+        .find(|node| node.id == input_node)
+        .ok_or("material node not found")?
+        .output_kind;
     let extraction_node_id = NodeId::generate();
-    let analysis_id = AnalysisId::generate();
+    let mut node_extensions = Extensions::new();
+    if input_kind == MaterialKind::Static {
+        node_extensions.insert("spivac.ui.material_region".into(), serde_json::json!(true));
+    }
     session.nodes.push(TransformationNode {
         id: extraction_node_id.clone(),
         kind_version: 1,
         inputs: vec![input_node],
         enabled: true,
-        output_kind: MaterialKind::Temporal,
+        output_kind: input_kind,
         operation: Transformation::ExtractRegion {
             time_start_seconds,
             time_end_seconds,
@@ -303,9 +406,34 @@ fn extract_region_from_open_session(
             max_frequency_hz,
             extensions: Extensions::new(),
         },
-        extensions: Extensions::new(),
+        extensions: node_extensions,
     });
 
+    if input_kind == MaterialKind::Static {
+        evaluate_material(&open.loaded, &session, &extraction_node_id)?;
+        let now = chrono::Utc::now().fixed_offset();
+        session.session.modified_at = now;
+        advance_workspace_revision(
+            &mut session,
+            "extract_region",
+            "Extract region".into(),
+            now,
+            |_| {},
+        )
+        .map_err(display_error)?;
+        session.validate().map_err(display_error)?;
+        save(&open.path, &session, &open.loaded.assets()).map_err(display_error)?;
+        let loaded = LoadedSession::open(&open.path).map_err(display_error)?;
+        let overview = session_overview(&loaded, &open.path, open.temporary_directory.is_none())
+            .map_err(display_error)?;
+        open.loaded = loaded;
+        return Ok(ExtractionResult {
+            overview,
+            material_id: format!("node:{extraction_node_id}"),
+        });
+    }
+
+    let analysis_id = AnalysisId::generate();
     let extracted = {
         let stores = analysis_stores(&open.loaded, &session).map_err(display_error)?;
         let mut evaluator = Evaluator::new(&session, stores).map_err(display_error)?;
@@ -378,27 +506,40 @@ fn extract_region_from_open_session(
 fn apply_region_operation_to_session(
     open: &mut OpenSession,
     material_id: &str,
-    selection: RegionBounds,
+    selection: Option<RegionBounds>,
     requested_operation: RegionOperation,
 ) -> Result<ExtractionResult, String> {
     let mut session = open.loaded.session.clone();
     let input_node = resolve_material_node(&mut session, material_id).map_err(display_error)?;
-    let region_node_id = NodeId::generate();
-    session.nodes.push(TransformationNode {
-        id: region_node_id.clone(),
-        kind_version: 1,
-        inputs: vec![input_node],
-        enabled: true,
-        output_kind: MaterialKind::Temporal,
-        operation: Transformation::ExtractRegion {
-            time_start_seconds: selection.time_start_seconds,
-            time_end_seconds: selection.time_end_seconds,
-            min_frequency_hz: selection.min_frequency_hz,
-            max_frequency_hz: selection.max_frequency_hz,
+    let input_kind = session
+        .nodes
+        .iter()
+        .find(|node| node.id == input_node)
+        .ok_or("material node not found")?
+        .output_kind;
+    let operation_input = if let Some(selection) = selection {
+        let region_node_id = NodeId::generate();
+        session.nodes.push(TransformationNode {
+            id: region_node_id.clone(),
+            kind_version: 1,
+            inputs: vec![input_node],
+            enabled: true,
+            output_kind: input_kind,
+            operation: Transformation::ExtractRegion {
+                time_start_seconds: selection.time_start_seconds,
+                time_end_seconds: selection.time_end_seconds,
+                min_frequency_hz: selection.min_frequency_hz,
+                max_frequency_hz: selection.max_frequency_hz,
+                extensions: Extensions::new(),
+            },
             extensions: Extensions::new(),
-        },
-        extensions: Extensions::new(),
-    });
+        });
+        region_node_id
+    } else if input_kind == MaterialKind::Static {
+        input_node
+    } else {
+        return Err("select a region before transforming a temporal material".into());
+    };
 
     let (operation, operation_name, command_kind) = match requested_operation {
         RegionOperation::FrequencyTransform { mode, amount } => {
@@ -457,9 +598,9 @@ fn apply_region_operation_to_session(
     session.nodes.push(TransformationNode {
         id: operation_node_id.clone(),
         kind_version: 1,
-        inputs: vec![region_node_id],
+        inputs: vec![operation_input],
         enabled: true,
-        output_kind: MaterialKind::Temporal,
+        output_kind: input_kind,
         operation,
         extensions: Extensions::new(),
     });
@@ -605,9 +746,10 @@ fn create_audio_workspace(
         extensions: Extensions::new(),
     };
     let mut analysis = persistable.analysis;
-    analysis
-        .parameters
-        .insert("display_name".into(), serde_json::json!(source.name.clone()));
+    analysis.parameters.insert(
+        "display_name".into(),
+        serde_json::json!(source.name.clone()),
+    );
 
     let source_node_id = NodeId::generate();
     let layer_id = LayerId::generate();
@@ -716,16 +858,12 @@ fn create_audio_workspace(
 }
 
 fn absolute_file_uri(path: &Path) -> Result<String, String> {
-    let path = path
-        .to_str()
-        .ok_or("Audio path must be valid Unicode.")?
-        .replace('\\', "/");
+    let path = path.to_str().ok_or("Audio path must be valid Unicode.")?;
     #[cfg(windows)]
-    let path = if path.starts_with('/') {
-        path
-    } else {
-        format!("/{path}")
-    };
+    let path = normalize_windows_audio_path(path)?;
+    let path = path.replace('\\', "/");
+    #[cfg(windows)]
+    let path = format!("/{path}");
     let mut uri = String::from("file://");
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte) {
@@ -735,6 +873,23 @@ fn absolute_file_uri(path: &Path) -> Result<String, String> {
         }
     }
     Ok(uri)
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_audio_path(path: &str) -> Result<&str, String> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = path.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), Some(b'\\' | b'/'))
+    {
+        Ok(path)
+    } else {
+        Err(
+            "Audio must be on a local Windows drive; network and device paths are unsupported."
+                .into(),
+        )
+    }
 }
 
 fn session_overview(
@@ -772,7 +927,9 @@ fn session_overview(
             duration_seconds: source.duration_samples as f64 / source.sample_rate_hz as f64,
             track_count: analysis.track_ids.len(),
             observation_count: None,
+            frame_time_seconds: None,
             creation_method,
+            created_from: provenance[..provenance.len().saturating_sub(1)].to_vec(),
             provenance,
         });
     }
@@ -812,15 +969,15 @@ fn session_overview(
         .filter_map(|node| node.inputs.first().map(NodeId::as_str))
         .collect();
     for node in &session.nodes {
-        if matches!(
-            node.operation,
-            Transformation::Source { .. } | Transformation::Freeze { .. }
-        ) || !matches!(
-            node.output_kind,
-            MaterialKind::Temporal | MaterialKind::Static
-        ) || materialized_region_nodes.contains(node.id.as_str())
-            || (matches!(&node.operation, Transformation::ExtractRegion { .. })
-                && region_operation_inputs.contains(node.id.as_str()))
+        if matches!(node.operation, Transformation::Source { .. })
+            || (matches!(node.operation, Transformation::Freeze { .. })
+                && frame_name(node).is_none())
+            || !matches!(
+                node.output_kind,
+                MaterialKind::Temporal | MaterialKind::Static
+            )
+            || materialized_region_nodes.contains(node.id.as_str())
+            || (is_internal_region(node) && region_operation_inputs.contains(node.id.as_str()))
         {
             continue;
         }
@@ -838,7 +995,7 @@ fn session_overview(
                     .iter()
                     .find(|candidate| &candidate.id == input)
             })
-            .filter(|parent| !matches!(&parent.operation, Transformation::ExtractRegion { .. }))
+            .filter(|parent| !is_internal_region(parent))
             .or_else(|| {
                 node.inputs
                     .first()
@@ -861,14 +1018,35 @@ fn session_overview(
             .unwrap_or_else(|| source.name.clone());
         materials.push(MaterialSummary {
             id: format!("node:{}", node.id),
-            name: format!("{parent_name} · {creation_method}"),
+            name: frame_name(node)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{parent_name} · {creation_method}")),
             category,
             source_name: source.name.clone(),
-            duration_seconds: source.duration_samples as f64 / source.sample_rate_hz as f64,
+            // A static frame is a zero-duration spectral state, not an audio segment.
+            duration_seconds: if node.output_kind == MaterialKind::Static {
+                0.0
+            } else {
+                source.duration_samples as f64 / source.sample_rate_hz as f64
+            },
             track_count: source_analysis.track_ids.len(),
             observation_count: None,
+            frame_time_seconds: if node.output_kind == MaterialKind::Static {
+                frame_time_for_node(session, node)
+            } else {
+                None
+            },
             creation_method: creation_method.clone(),
-            provenance: vec![parent_name, creation_method],
+            created_from: vec![parent_name.clone()],
+            provenance: if node.output_kind == MaterialKind::Static && frame_name(node).is_none() {
+                let mut history = parent_node
+                    .map(|parent| static_provenance(session, parent, &analysis_names))
+                    .unwrap_or_default();
+                history.push(creation_method);
+                history
+            } else {
+                vec![parent_name, creation_method]
+            },
         });
     }
 
@@ -881,7 +1059,7 @@ fn session_overview(
         },
         is_saved,
         materials,
-        frame_extraction_supported: false,
+        frame_extraction_supported: true,
     })
 }
 
@@ -964,9 +1142,7 @@ fn analysis_material_name(analysis: &Analysis, category: &str, source_name: &str
         .map(|stem| format!("{stem} Analysis"));
 
     match display_name {
-        Some(name)
-            if category == "analysis" && legacy_analysis_name.as_deref() == Some(name) =>
-        {
+        Some(name) if category == "analysis" && legacy_analysis_name.as_deref() == Some(name) => {
             source_name.to_owned()
         }
         Some(name) => name.to_owned(),
@@ -994,7 +1170,7 @@ fn analysis_name(
 fn node_presentation(operation: &Transformation) -> (String, String) {
     match operation {
         Transformation::ExtractRegion { .. } => ("region".into(), "Region Selection".into()),
-        Transformation::Freeze { .. } => ("frame".into(), "Freeze Frame".into()),
+        Transformation::Freeze { .. } => ("frame".into(), "Extract Frame".into()),
         Transformation::Transpose { .. } => ("derived".into(), "Transpose".into()),
         Transformation::FrequencyTransform { .. } => {
             ("derived".into(), "Frequency Transform".into())
@@ -1018,6 +1194,9 @@ fn material_name_for_node(
     node: &TransformationNode,
     analysis_names: &BTreeMap<AnalysisId, String>,
 ) -> String {
+    if let Some(name) = frame_name(node) {
+        return name.to_owned();
+    }
     if let Transformation::Source { analysis_id, .. } = &node.operation {
         return analysis_names
             .get(analysis_id)
@@ -1035,8 +1214,63 @@ fn material_name_for_node(
         })
         .map(|parent| material_name_for_node(session, parent, analysis_names))
         .unwrap_or_else(|| "Material".into());
+    if is_internal_region(node) {
+        return parent_name;
+    }
     let (_, operation_name) = node_presentation(&node.operation);
     format!("{parent_name} · {operation_name}")
+}
+
+fn frame_name(node: &TransformationNode) -> Option<&str> {
+    if !matches!(node.operation, Transformation::Freeze { .. }) {
+        return None;
+    }
+    node.extensions.get("spivac.ui.frame_name")?.as_str()
+}
+
+fn is_internal_region(node: &TransformationNode) -> bool {
+    matches!(node.operation, Transformation::ExtractRegion { .. })
+        && node
+            .extensions
+            .get("spivac.ui.material_region")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+}
+
+fn frame_time_for_node(session: &Session, node: &TransformationNode) -> Option<f64> {
+    match &node.operation {
+        Transformation::Freeze {
+            resolved_seconds, ..
+        } => Some(*resolved_seconds),
+        _ => node
+            .inputs
+            .first()
+            .and_then(|id| session.nodes.iter().find(|candidate| &candidate.id == id))
+            .and_then(|parent| frame_time_for_node(session, parent)),
+    }
+}
+
+fn static_provenance(
+    session: &Session,
+    node: &TransformationNode,
+    analysis_names: &BTreeMap<AnalysisId, String>,
+) -> Vec<String> {
+    if matches!(node.operation, Transformation::Source { .. }) {
+        return vec![material_name_for_node(session, node, analysis_names)];
+    }
+    let mut history = node
+        .inputs
+        .first()
+        .and_then(|id| session.nodes.iter().find(|candidate| &candidate.id == id))
+        .map(|parent| static_provenance(session, parent, analysis_names))
+        .unwrap_or_default();
+    if !is_internal_region(node) {
+        history.push(node_presentation(&node.operation).1);
+    }
+    if let Some(name) = frame_name(node) {
+        history.push(name.to_owned());
+    }
+    history
 }
 
 fn source_analysis_for_node<'a>(
@@ -1190,6 +1424,7 @@ fn adapt_view(view: &ComputedView) -> MaterialView {
         20_000.0
     };
     MaterialView {
+        is_static: view.kind == MaterialKind::Static,
         time_start_seconds,
         time_end_seconds,
         duration_seconds: (time_end_seconds - time_start_seconds).max(0.0),
@@ -1464,12 +1699,12 @@ mod tests {
         let transformed = apply_region_operation_to_session(
             &mut open,
             &source_material.id,
-            RegionBounds {
+            Some(RegionBounds {
                 time_start_seconds: 0.0,
                 time_end_seconds: duration,
                 min_frequency_hz: 20.0,
                 max_frequency_hz: 20_000.0,
-            },
+            }),
             RegionOperation::FrequencyTransform {
                 mode: RegionFrequencyMode::Additive,
                 amount: 10.0,
@@ -1498,6 +1733,173 @@ mod tests {
             .expect("evaluate persisted transformed material");
         let transformed_frequency = transformed_view.frames[0].observations[0].frequency_hz;
         assert!((transformed_frequency - source_frequency - 10.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn extracted_frames_are_persistent_selectable_and_transformable() {
+        let (chunk, manifest) =
+            session_example::documented_examples(include_str!("../../docs/SESSION_FILE_FORMAT.md"));
+        let session: Session = serde_json::from_str(&manifest).expect("documented session");
+        let assets = BTreeMap::from([(
+            session.analyses[0].chunks[0].path.clone(),
+            chunk.into_bytes(),
+        )]);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("frame-workspace.spivac");
+        save(&path, &session, &assets).expect("save fixture");
+        let loaded = LoadedSession::open(&path).expect("load fixture");
+        let overview = session_overview(&loaded, &path, true).expect("catalog fixture");
+        assert!(overview
+            .materials
+            .iter()
+            .all(|material| material.category != "frame"));
+        let source = overview
+            .materials
+            .iter()
+            .find(|material| material.category == "analysis")
+            .unwrap();
+        let source_id = source.id.clone();
+        let source_name = source.name.clone();
+        let mut open = OpenSession {
+            path,
+            temporary_directory: None,
+            loaded,
+        };
+
+        let extracted =
+            extract_frame_from_open_session(&mut open, &source_id, 0.0).expect("extract frame");
+        let frame = extracted
+            .overview
+            .materials
+            .iter()
+            .find(|item| item.id == extracted.material_id)
+            .unwrap();
+        assert_eq!(frame.name, "Extracted Frame 01");
+        assert_eq!(frame.category, "frame");
+        assert_eq!(frame.frame_time_seconds, Some(0.0));
+        assert_eq!(frame.duration_seconds, 0.0);
+        assert_eq!(frame.provenance, [source_name, "Extract Frame".into()]);
+
+        let reopened = LoadedSession::open(&open.path).expect("reopen frame workspace");
+        let reopened_overview = session_overview(&reopened, &open.path, true).unwrap();
+        assert!(reopened_overview
+            .materials
+            .iter()
+            .any(|item| item.id == extracted.material_id && item.name == "Extracted Frame 01"));
+        let mut reopened_session = reopened.session.clone();
+        let target = resolve_material_node(&mut reopened_session, &extracted.material_id)
+            .expect("select frame");
+        let view = evaluate_material(&reopened, &reopened_session, &target)
+            .expect("evaluate selected frame");
+        assert!(view.is_static);
+        assert_eq!(view.duration_seconds, 0.0);
+        assert_eq!(view.frames.len(), 1);
+        assert_eq!(view.observation_count, 1);
+
+        let transforms = [
+            RegionOperation::FrequencyTransform {
+                mode: RegionFrequencyMode::Additive,
+                amount: 10.0,
+            },
+            RegionOperation::QuantizeToScale {
+                scale: QuantizationScale::Chromatic12Tet,
+                root_frequency_hz: 261.625565,
+            },
+            RegionOperation::HarmonicStretch {
+                fundamental_hz: 220.0,
+                stretch_ratio: 1.5,
+            },
+        ];
+        for (index, operation) in transforms.into_iter().enumerate() {
+            let result = apply_region_operation_to_session(
+                &mut open,
+                &extracted.material_id,
+                None,
+                operation,
+            )
+            .expect("transform frame");
+            let mut session = open.loaded.session.clone();
+            let target = resolve_material_node(&mut session, &result.material_id).unwrap();
+            let transformed = evaluate_material(&open.loaded, &session, &target)
+                .expect("evaluate transformed frame");
+            assert!(transformed.is_static);
+            assert_eq!(transformed.observation_count, view.observation_count);
+            assert_eq!(transformed.duration_seconds, 0.0);
+            if index == 0 {
+                assert!(
+                    (transformed.frames[0].observations[0].frequency_hz
+                        - view.frames[0].observations[0].frequency_hz
+                        - 10.0)
+                        .abs()
+                        < 1e-8
+                );
+            }
+        }
+        let region = extract_region_from_open_session(
+            &mut open,
+            &extracted.material_id,
+            0.0,
+            0.0,
+            400.0,
+            500.0,
+        )
+        .expect("extract a frequency region from the static frame");
+        let region_name = region
+            .overview
+            .materials
+            .iter()
+            .find(|item| item.id == region.material_id)
+            .unwrap()
+            .name
+            .clone();
+        let transformed_region = apply_region_operation_to_session(
+            &mut open,
+            &region.material_id,
+            None,
+            RegionOperation::FrequencyTransform {
+                mode: RegionFrequencyMode::Additive,
+                amount: 10.0,
+            },
+        )
+        .expect("transform static region");
+        assert!(transformed_region
+            .overview
+            .materials
+            .iter()
+            .any(|item| item.id == region.material_id));
+        let transformed_summary = transformed_region
+            .overview
+            .materials
+            .iter()
+            .find(|item| item.id == transformed_region.material_id)
+            .unwrap();
+        assert_eq!(transformed_summary.created_from, [region_name]);
+        let second = extract_frame_from_open_session(&mut open, &source_id, 0.0)
+            .expect("extract second frame");
+        assert_eq!(
+            second
+                .overview
+                .materials
+                .iter()
+                .find(|item| item.id == second.material_id)
+                .unwrap()
+                .name,
+            "Extracted Frame 02"
+        );
+    }
+
+    #[test]
+    fn windows_audio_paths_handle_verbatim_drive_paths() {
+        assert_eq!(
+            normalize_windows_audio_path(r"\\?\C:\Users\runner\Bell Tone.wav").unwrap(),
+            r"C:\Users\runner\Bell Tone.wav"
+        );
+        assert_eq!(
+            normalize_windows_audio_path(r"C:\Users\runner\Bell Tone.wav").unwrap(),
+            r"C:\Users\runner\Bell Tone.wav"
+        );
+        assert!(normalize_windows_audio_path(r"\\?\UNC\server\share\audio.wav").is_err());
+        assert!(normalize_windows_audio_path(r"\\server\share\audio.wav").is_err());
     }
 
     #[test]
@@ -1550,11 +1952,38 @@ mod tests {
             evaluate_material(&open.loaded, &session, &target).expect("evaluate imported audio");
         assert!(view.observation_count > 0);
 
+        let midpoint = (view.frames[0].time_seconds + view.frames[1].time_seconds) / 2.0;
+        let frame = extract_frame_from_open_session(&mut open, &overview.materials[0].id, midpoint)
+            .expect("extract frame in unsaved workspace");
+        let summary = frame
+            .overview
+            .materials
+            .iter()
+            .find(|item| item.id == frame.material_id)
+            .unwrap();
+        assert_eq!(
+            summary.frame_time_seconds,
+            Some(view.frames[0].time_seconds)
+        );
+        assert!(!frame.overview.is_saved);
         let saved_path = directory.path().join("Bell Tone.spivac");
         let saved = save_open_session_as(&mut open, saved_path.clone()).expect("save workspace");
         assert!(saved.is_saved);
         assert_eq!(saved.path, saved_path.to_string_lossy());
         assert!(open.temporary_directory.is_none());
-        LoadedSession::open(&saved_path).expect("reopen saved workspace");
+        let reopened = LoadedSession::open(&saved_path).expect("reopen saved workspace");
+        let reopened_overview = session_overview(&reopened, &saved_path, true).unwrap();
+        assert!(reopened_overview
+            .materials
+            .iter()
+            .any(|item| item.id == frame.material_id && item.category == "frame"));
+        let mut session = reopened.session.clone();
+        let target = resolve_material_node(&mut session, &frame.material_id).unwrap();
+        let reopened_frame =
+            evaluate_material(&reopened, &session, &target).expect("evaluate reopened frame");
+        assert_eq!(
+            reopened_frame.frames[0].time_seconds,
+            view.frames[0].time_seconds
+        );
     }
 }
