@@ -1465,9 +1465,21 @@ impl<'a> Evaluator<'a> {
                         observation.frequency_hz = match mode {
                             FrequencyTransformMode::Additive { delta_hz } => frequency + delta_hz,
                             FrequencyTransformMode::Multiplicative { ratio } => frequency * ratio,
+                            FrequencyTransformMode::MultiplicativeAroundPivot {
+                                ratio,
+                                pivot_hz,
+                            } => {
+                                if *ratio == 1.0 {
+                                    frequency
+                                } else {
+                                    pivot_hz + (frequency - pivot_hz) * ratio
+                                }
+                            }
                             FrequencyTransformMode::Exponential { exponent, pivot_hz } => {
                                 if *exponent == 1.0 || frequency == *pivot_hz {
                                     frequency
+                                } else if *pivot_hz == 0.0 {
+                                    frequency.powf(*exponent)
                                 } else {
                                     let log_pivot = pivot_hz.ln();
                                     (log_pivot + *exponent * (frequency.ln() - log_pivot)).exp()

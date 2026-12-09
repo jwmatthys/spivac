@@ -1,5 +1,6 @@
 use spivac::domain::{AnalysisId, Extensions, MaterialKind, Observation, ObservationId, TrackId};
 use spivac::evaluation::{ComputedFrame, ComputedObservation, ComputedView};
+use spivac::exposure;
 use spivac::rendering::render_material;
 
 fn observation(
@@ -101,6 +102,35 @@ fn temporal_playhead_preserves_timestamp_duration_and_renders_untracked_observat
 }
 
 #[test]
+fn temporal_voice_entries_and_exits_fade_over_20ms_across_short_frames() {
+    let view = ComputedView {
+        kind: MaterialKind::Temporal,
+        frames: (0..=30)
+            .map(|index| {
+                let observations = if (5..=20).contains(&index) {
+                    vec![observation(
+                        &format!("voice{index}"),
+                        1000.0,
+                        1.0,
+                        Some("voice"),
+                    )]
+                } else {
+                    vec![]
+                };
+                frame(index, index as f64 * 0.01, observations)
+            })
+            .collect(),
+    };
+    let audio = render_material(&view, 0.0).unwrap();
+    let sample = |seconds: f64| f64::from(audio.samples[(seconds * 48_000.0).round() as usize]);
+    assert!((sample(0.04525) - 0.8 * 0.525 * 0.2625).abs() < 0.002);
+    assert!((sample(0.05025) - 0.8 * 0.5125).abs() < 0.002);
+    assert!((sample(0.06525) - 0.8).abs() < 0.002);
+    assert!((sample(0.20525) - 0.8 * 0.475 * 0.2375).abs() < 0.002);
+    assert_eq!(sample(0.21525), 0.0);
+}
+
+#[test]
 fn nyquist_and_invalid_materials_are_handled_explicitly() {
     let mut view = ComputedView {
         kind: MaterialKind::Static,
@@ -118,4 +148,150 @@ fn nyquist_and_invalid_materials_are_handled_explicitly() {
     assert!(render_material(&view, 0.0).is_err());
     view.frames.clear();
     assert!(render_material(&view, 0.0).is_err());
+}
+
+#[test]
+fn temporal_exposure_ranks_each_frame_and_limits_simultaneous_tracks() {
+    let view = ComputedView {
+        kind: MaterialKind::Temporal,
+        frames: vec![
+            frame(
+                0,
+                0.0,
+                vec![
+                    observation("a0", 220.0, 3.0, Some("a")),
+                    observation("b0", 440.0, 2.0, Some("b")),
+                    observation("u0", 880.0, 100.0, None),
+                ],
+            ),
+            frame(
+                1,
+                0.1,
+                vec![
+                    observation("a1", 220.0, 1.0, Some("a")),
+                    observation("b1", 440.0, 3.0, Some("b")),
+                    observation("c1", 110.0, 2.0, Some("c")),
+                ],
+            ),
+            frame(
+                2,
+                0.2,
+                vec![
+                    observation("d2", 110.0, 4.0, Some("d")),
+                    observation("e2", 220.0, 3.0, Some("e")),
+                ],
+            ),
+        ],
+    };
+    let ranks = exposure::ranks(&view, view.kind).unwrap();
+    assert_eq!(
+        ranks,
+        vec![
+            vec![Some(0), Some(1), None],
+            vec![Some(2), Some(0), Some(1)],
+            vec![Some(0), Some(1)]
+        ]
+    );
+    assert_eq!(exposure::maximum(&ranks), 3);
+    let filtered = exposure::filter(&view, view.kind, 1).unwrap();
+    let ids: Vec<_> = filtered
+        .frames
+        .iter()
+        .map(|frame| {
+            frame
+                .observations
+                .iter()
+                .map(|o| o.observation.id.as_str())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(ids, vec![vec!["a0"], vec!["b1"], vec!["d2"]]);
+    let two = exposure::filter(&view, view.kind, 2).unwrap();
+    assert_eq!(
+        two.frames
+            .iter()
+            .map(|f| f.observations.len())
+            .collect::<Vec<_>>(),
+        vec![2, 2, 2]
+    );
+    assert_eq!(view.frames[0].observations.len(), 3);
+    assert!(exposure::validate_count(&view, 0).is_err());
+    assert!(exposure::validate_count(&view, 4).is_err());
+    assert!(exposure::validate_count(&view, 3).is_ok());
+
+    let expected = ComputedView {
+        kind: MaterialKind::Temporal,
+        frames: vec![
+            frame(0, 0.0, vec![observation("a0", 220.0, 3.0, Some("a"))]),
+            frame(1, 0.1, vec![observation("b1", 440.0, 3.0, Some("b"))]),
+            frame(2, 0.2, vec![observation("d2", 110.0, 4.0, Some("d"))]),
+        ],
+    };
+    assert_eq!(
+        render_material(&filtered, 0.0).unwrap().samples,
+        render_material(&expected, 0.0).unwrap().samples
+    );
+    let frozen = ComputedView {
+        kind: MaterialKind::Static,
+        frames: vec![view.frames[1].clone()],
+    };
+    assert_eq!(
+        exposure::filter(&frozen, view.kind, 1).unwrap().frames[0].observations,
+        expected.frames[1].observations
+    );
+}
+
+#[test]
+fn exposure_ties_and_static_observations_use_amplitude_then_frequency_then_identity() {
+    let view = ComputedView {
+        kind: MaterialKind::Static,
+        frames: vec![frame(
+            0,
+            0.0,
+            vec![
+                observation("z", 220.0, 2.0, Some("z")),
+                observation("a", 220.0, 2.0, None),
+                observation("higher", 440.0, 2.0, None),
+                observation("weak", 110.0, 1.0, None),
+            ],
+        )],
+    };
+    assert_eq!(
+        exposure::ranks(&view, view.kind).unwrap(),
+        vec![vec![Some(1), Some(0), Some(2), Some(3)]]
+    );
+    let filtered = exposure::filter(&view, view.kind, 1).unwrap();
+    assert_eq!(
+        filtered.frames[0].observations[0].observation.id.as_str(),
+        "a"
+    );
+    let temporal = ComputedView {
+        kind: MaterialKind::Temporal,
+        frames: vec![view.frames[0].clone()],
+    };
+    assert_eq!(
+        exposure::ranks(&temporal, temporal.kind).unwrap(),
+        vec![vec![Some(0), None, None, None]]
+    );
+    let tied = ComputedView {
+        kind: MaterialKind::Temporal,
+        frames: vec![frame(
+            0,
+            0.0,
+            vec![
+                observation("z", 220.0, 2.0, Some("z")),
+                observation("a", 220.0, 2.0, Some("a")),
+                observation("high", 440.0, 2.0, Some("b")),
+            ],
+        )],
+    };
+    assert_eq!(
+        exposure::ranks(&tied, tied.kind).unwrap(),
+        vec![vec![Some(1), Some(0), Some(2)]]
+    );
+    let empty = ComputedView {
+        kind: MaterialKind::Temporal,
+        frames: vec![frame(0, 0.0, vec![observation("u", 440.0, 1.0, None)])],
+    };
+    assert!(exposure::validate_count(&empty, 0).is_err());
 }

@@ -28,6 +28,8 @@ export type ViewObservation = {
   frequencyHz: number
   amplitude: number
   trackId: string | null
+  exposureId: string | null
+  exposureRank: number | null
 }
 
 export type ViewFrame = {
@@ -44,6 +46,7 @@ export type MaterialView = {
   maxFrequencyHz: number
   trackCount: number
   observationCount: number
+  exposureMax: number
   frames: ViewFrame[]
 }
 
@@ -58,14 +61,15 @@ export type RenderedAudition = {
   frozenView: MaterialView | null
 }
 
-export const renderMaterial = (materialId: string, startSeconds: number, freeze: boolean) =>
-  invoke<RenderedAudition>('render_material', { materialId, startSeconds, freeze })
+export const renderMaterial = (materialId: string, startSeconds: number, freeze: boolean, exposureCount: number) =>
+  invoke<RenderedAudition>('render_material', { materialId, startSeconds, freeze, exposureCount })
 
 export type RegionOperation =
   | {
       kind: 'frequency_transform'
       mode: 'additive' | 'multiplicative' | 'exponential'
       amount: number
+      pivotHz?: number
     }
   | {
       kind: 'quantize_to_scale'
@@ -89,6 +93,9 @@ export const saveSessionAs = (path: string) =>
 
 export const reloadSession = () =>
   invoke<SessionOverview>('reload_session')
+
+export const deleteMaterial = (materialId: string) =>
+  invoke<SessionOverview>('delete_material', { materialId })
 
 export const getMaterialView = (materialId: string) =>
   invoke<MaterialView>('get_material_view', { materialId })

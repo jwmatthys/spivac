@@ -65,6 +65,10 @@ materials together as first-class compositional peers. Material type is
 metadata, not browser hierarchy; do not create category groups, folders, or
 nested rows.
 
+Press Delete (Backspace on macOS) to remove the active material without a
+confirmation. Dependent materials remain available; their underlying source
+data is retained. The next material becomes active, if one remains.
+
 The Inspector answers:
 
 > What is this material?
@@ -101,6 +105,27 @@ The user may:
 - step frame-by-frame
 - inspect pitch trajectories
 - compare reference overlays
+
+Use the mouse wheel or trackpad scroll over the canvas to zoom in or out in
+time around the pointer. `+` and `-` zoom around the current canvas pointer,
+or the center when the pointer is outside the canvas. Canvas and timeline
+remain aligned, while the playhead, markers, and region selection retain
+their material times. Zoom is temporary and resets when selecting a different
+material.
+
+The frequency axis starts at 20 Hz. Lower frequencies remain in the material
+and can be auditioned or transformed, but are clipped from the canvas.
+Visible partials range from cyan (strongest) through purple (weakest) according
+to their exposure rank in each frame.
+
+Use Arrow Down to reduce the number of strongest partials shown at each frame
+and Arrow Up to increase it. The Inspector shows the limit and the maximum
+simultaneous eligible partials across frames. The canvas and audition use the
+same frame-local ranking, including Freeze; changing exposure during an
+audition re-renders it and crossfades at the current playback position. Loading a temporal material exposes
+up to 16 tracked partials per frame; untracked observations are excluded.
+Loading a static frame still exposes all its observations. Exposure is
+temporary and never creates or edits a material.
 
 ---
 
@@ -159,6 +184,9 @@ F
 Evaluates the frame nearest the playhead, displays a temporary overlay, and
 auditions its spectrum for two seconds. A selected static material is auditioned
 directly. Freeze is transient: it creates no material and is not persisted.
+While Freeze is active, Left and Right move to and audition the previous or
+next distinct frame. Freeze remains active after the sound ends until stopped
+or replaced by normal playback.
 
 Purpose:
 
@@ -169,8 +197,14 @@ Hear the harmonic content of a single frame.
 Audition uses offline additive resynthesis, not the original recorded audio.
 Temporal materials play over their evaluated frame times; static and single-frame
 materials sound for two seconds. A 20 ms attack and release soften boundaries.
+Voices entering or leaving temporal playback and replacement or stopped audio
+also use 20 ms fades.
 At the exact end of a temporal material no audio remains, so move the playhead
-earlier or use Shift+Space. The playhead does not advance during playback.
+earlier or use Shift+Space. During temporal playback the playhead follows the
+audio; seeking during playback starts audio at the new position. Freeze and
+static auditions keep the playhead at the selected frame.
+Press W to return to the material's first frame; during playback or Freeze,
+audition continues from that frame.
 
 ---
 
@@ -254,7 +288,12 @@ Bell.wav
 Bell Attack
 ```
 
-## Transform a Region
+## Transform a Material or Region
+
+The Inspector's Material Operations apply to every frame and observation of
+the selected material, regardless of harmonic exposure. With no region
+selected, the canvas context menu offers the same whole-material operations.
+The result is a new derived material; the input remains unchanged.
 
 Right-click the Spectral Canvas with a region selected to open:
 
@@ -270,19 +309,20 @@ Clear Selection
 Frequency Transform, Quantize To Scale, and Harmonic Stretch open focused
 dialogs. Their operations use the existing evaluator and create a persisted
 derived material; the result appears in the Material Browser and becomes
-active. The Inspector offers the same three actions while a region is selected.
+active. The Inspector offers separate selection and material actions while a
+region is selected, and the dialog identifies which scope will be transformed.
 
 Current dialog defaults and constraints:
 
-- Exponential Frequency Transform uses a fixed 440 Hz pivot.
+- Multiplicative and Exponential Frequency Transform have editable pivots
+  defaulting to 0 Hz. At zero, Exponential uses the legacy power formula.
 - Quantize To Scale converts the selected C-B root at octave 4 to frequency
   and uses a fixed 100-cent tolerance.
 - Harmonic Stretch requires positive fundamental frequency and ratio.
 
-Without a region, the context menu offers Mark Frame, Freeze, Extract Frame,
-and Properties. For a selected static frame, the Inspector offers the same
-three transforms for the whole frame without a region. Freeze shows a temporary
-overlay and auditions it without creating a material.
+Without a region, the context menu also offers Mark Frame, Freeze, Extract
+Frame, and Properties. Freeze shows a temporary overlay and auditions it
+without creating a material.
 
 ---
 

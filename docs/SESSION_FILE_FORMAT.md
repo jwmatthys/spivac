@@ -88,6 +88,11 @@ musical data must instead use a separately versioned core kind or a future
 format version. Unknown non-extension fields in 1.0 require the
 forward-compatibility behavior in section 12.
 
+The UI stores deleted material IDs in the session extension
+`spivac.ui.deleted_materials`. This removes them from the material browser
+without pruning analysis, graph, or history data needed by other materials.
+Readers that do not recognize this extension may show those materials again.
+
 ## 3. Manifest
 
 Top-level fields:
@@ -218,7 +223,7 @@ Version 1.0 defines these node kinds, all with `kind_version: 1`:
 | `source` | No inputs; `temporal` | `analysis_id` |
 | `freeze` | One temporal input; `static` | `requested_seconds`, `resolved_frame_index`, `resolved_seconds`, `resolution: "nearest_earlier_on_tie"` |
 | `transpose` | One input; same output kind | `unit` (`hertz`, `ratio`, `semitones`, `cents`), `amount`, `selection_id` |
-| `frequency_transform` | One input; same output kind | `mode` (`additive`, `multiplicative`, `exponential`, `invert` and its mode-specific parameters), `selection_id` |
+| `frequency_transform` | One input; same output kind | `mode` (`additive`, `multiplicative`, `multiplicative_around_pivot`, `exponential`, `invert` and its mode-specific parameters), `selection_id` |
 | `harmonic_stretch` | One input; same output kind | positive `fundamental_hz`, positive `ratio`, `selection_id` |
 | `extract_region` | One temporal input; `temporal` | inclusive `time_start_seconds`, `time_end_seconds`, `min_frequency_hz`, `max_frequency_hz` |
 | `gain` | One input; same output kind | non-negative `multiplier`, `selection_id` |
@@ -243,6 +248,16 @@ explicit evaluation error. Gain multiplies amplitude. Set operations apply
 the specified value to selected elements. Filter keeps or removes the
 selected elements according to `mode`; it does not change retained values.
 All these operations preserve the identities of retained elements.
+
+Frequency transform's `multiplicative` mode multiplies by its positive `ratio`.
+`multiplicative_around_pivot` requires positive `ratio` and non-negative
+`pivot_hz`, and computes `pivot_hz + (frequency - pivot_hz) * ratio`.
+`exponential` requires a positive `exponent` and non-negative `pivot_hz`.
+For a positive pivot it computes `pivot_hz * (frequency / pivot_hz)^exponent`;
+for zero it computes `frequency^exponent`. Results must be finite and
+positive. Existing positive-pivot exponential and `multiplicative` nodes retain their original semantics;
+older implementations that do not recognize `multiplicative_around_pivot`
+or zero exponential pivots cannot open sessions containing those values.
 
 For quantization, `base_hz` MUST be positive, `period_ratio` MUST be greater
 than 1, and `degrees_cents` MUST be a non-empty, strictly increasing array

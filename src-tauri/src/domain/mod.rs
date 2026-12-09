@@ -403,6 +403,7 @@ pub enum TransposeUnit {
 pub enum FrequencyTransformMode {
     Additive { delta_hz: f64 },
     Multiplicative { ratio: f64 },
+    MultiplicativeAroundPivot { ratio: f64, pivot_hz: f64 },
     Exponential { exponent: f64, pivot_hz: f64 },
     Invert { pivot_hz: f64 },
 }

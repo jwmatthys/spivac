@@ -371,8 +371,12 @@ impl TransformationGraph {
                                 FrequencyTransformMode::Multiplicative { ratio } => {
                                     positive(*ratio)
                                 }
+                                FrequencyTransformMode::MultiplicativeAroundPivot {
+                                    ratio,
+                                    pivot_hz,
+                                } => positive(*ratio) && nonnegative(*pivot_hz),
                                 FrequencyTransformMode::Exponential { exponent, pivot_hz } => {
-                                    positive(*exponent) && positive(*pivot_hz)
+                                    positive(*exponent) && nonnegative(*pivot_hz)
                                 }
                                 FrequencyTransformMode::Invert { pivot_hz } => positive(*pivot_hz),
                             };

@@ -1055,6 +1055,25 @@ kbd {
   vector-effect: non-scaling-stroke;
 }
 
+.exposure-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #b7c3c8;
+  font-size: 10px;
+}
+
+.exposure-controls > div {
+  display: flex;
+  gap: 4px;
+}
+
+.exposure-controls button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
 .available-operations {
   display: grid;
   gap: 5px;

@@ -38,16 +38,21 @@ Priority order:
 
 The spectral canvas is always the dominant visual element.
 
+Time zoom preserves the shared horizontal alignment of the canvas and timeline.
+Clip off-screen trajectories, overlays, selections, and playhead without
+changing their material coordinates; keep the existing restrained visual
+hierarchy rather than adding navigation chrome.
+
 ---
 
 # 3. Color System
 
 ## Active Material
 
-Primary color:
+Rank colors:
 
 ```text
-Ice Cyan
+HSV cyan (strongest) through purple (weakest visible)
 ```
 
 Purpose:
@@ -133,10 +138,10 @@ Persistent until deselected.
 White
 ```
 
-Distinct from the active cyan material. Freeze renders a temporary white
-observation overlay at the playhead and auditions it without creating a
-persistent material. Rendering and playback state remain visually subordinate
-in the status bar.
+Freeze renders a temporary observation overlay at the playhead, using
+exposure-rank colors with white outlines and glow, and auditions it without
+creating a persistent material. Rendering and playback state remain visually
+subordinate in the status bar.
 
 Indicates the inspected frozen spectral state.
 
@@ -385,6 +390,16 @@ Contains:
 
 The inspector should not be required for ordinary composition.
 
+Harmonic Exposure uses a compact count and subdued increment/decrement
+buttons in the Inspector. Keyboard arrows provide the same control without
+requiring the panel. Trajectory segments outside each frame's strongest
+partials disappear rather than being dimmed, with no line across hidden gaps.
+Untracked temporal observations are excluded from the active display and
+audition. Reference overlays retain their existing subdued styling.
+The frequency axis starts at 20 Hz. Active observations use an HSV ramp
+from cyan for the strongest to purple for the weakest visible partial in
+each frame; colors interpolate along trajectories as their rankings change.
+
 ---
 
 # 14. Operation Menus and Dialogs
@@ -393,8 +408,9 @@ The spectral canvas context menu is compact and subordinate to the spectrum.
 Use restrained separators between extraction, transformation, and general
 actions. Unavailable operations remain visibly disabled and explain why.
 
-Transform dialogs use the dark panel palette, compact labeled controls, and
-clear Cancel/Apply actions. Keep the canvas visible behind a subtle backdrop
+Transform dialogs identify whether they affect the material or selected region,
+and use the dark panel palette, compact labeled controls, and clear Cancel/Apply
+actions. Keep the canvas visible behind a subtle backdrop
 where practical. Validation errors should be readable and must not silently
 discard invalid values.
 

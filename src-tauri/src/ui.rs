@@ -15,6 +15,7 @@ use spivac::domain::{
     WorkspaceRevisionId,
 };
 use spivac::evaluation::{ComputedView, Evaluator};
+use spivac::exposure;
 use spivac::session::{save, ArchiveAssets, AssetSource, LoadedSession, SessionError, Validate};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -70,6 +71,7 @@ pub struct MaterialView {
     pub max_frequency_hz: f64,
     pub track_count: usize,
     pub observation_count: usize,
+    pub exposure_max: usize,
     pub frames: Vec<ViewFrame>,
 }
 
@@ -94,6 +96,8 @@ pub struct ViewObservation {
     pub frequency_hz: f64,
     pub amplitude: f64,
     pub track_id: Option<String>,
+    pub exposure_id: Option<String>,
+    pub exposure_rank: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +106,8 @@ pub struct ExtractionResult {
     pub overview: SessionOverview,
     pub material_id: String,
 }
+
+const DELETED_MATERIALS: &str = "spivac.ui.deleted_materials";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +128,7 @@ pub enum RegionOperation {
     FrequencyTransform {
         mode: RegionFrequencyMode,
         amount: f64,
+        pivot_hz: Option<f64>,
     },
     QuantizeToScale {
         scale: QuantizationScale,
@@ -192,6 +199,46 @@ pub fn reload_session(state: State<'_, UiState>) -> Result<SessionOverview, Stri
 }
 
 #[tauri::command]
+pub fn delete_material(
+    material_id: String,
+    state: State<'_, UiState>,
+) -> Result<SessionOverview, String> {
+    let mut guard = state.0.lock().map_err(display_error)?;
+    let open = guard.as_mut().ok_or("no session is open")?;
+    delete_material_from_open_session(open, &material_id)
+}
+
+fn delete_material_from_open_session(
+    open: &mut OpenSession,
+    material_id: &str,
+) -> Result<SessionOverview, String> {
+    let overview = session_overview(&open.loaded, &open.path, open.temporary_directory.is_none())
+        .map_err(display_error)?;
+    if !overview
+        .materials
+        .iter()
+        .any(|material| material.id == material_id)
+    {
+        return Err("material is not present in the workspace".into());
+    }
+
+    let mut session = open.loaded.session.clone();
+    let mut deleted = deleted_materials(&session).map_err(display_error)?;
+    deleted.insert(material_id.to_owned());
+    session
+        .extensions
+        .insert(DELETED_MATERIALS.into(), serde_json::json!(deleted));
+    session.session.modified_at = chrono::Utc::now().fixed_offset();
+    session.validate().map_err(display_error)?;
+    save(&open.path, &session, &open.loaded.assets()).map_err(display_error)?;
+    let loaded = LoadedSession::open(&open.path).map_err(display_error)?;
+    let overview = session_overview(&loaded, &open.path, open.temporary_directory.is_none())
+        .map_err(display_error)?;
+    open.loaded = loaded;
+    Ok(overview)
+}
+
+#[tauri::command]
 pub fn get_material_view(
     material_id: String,
     state: State<'_, UiState>,
@@ -208,24 +255,55 @@ pub async fn render_material(
     material_id: String,
     start_seconds: f64,
     freeze: bool,
+    exposure_count: usize,
     state: State<'_, UiState>,
 ) -> Result<RenderedAudition, String> {
     let open_state = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let computed = {
+        let (computed, source_kind) = {
             let guard = open_state.lock().map_err(display_error)?;
             let open = guard.as_ref().ok_or("no session is open")?;
-            evaluate_for_audition(open, &material_id, start_seconds, freeze)?
+            evaluate_exposed_for_audition(
+                open,
+                &material_id,
+                start_seconds,
+                freeze,
+                exposure_count,
+            )?
         };
         let pcm = spivac::rendering::render_material(&computed, start_seconds)?;
         Ok(RenderedAudition {
             sample_rate: pcm.sample_rate,
             samples: pcm.samples,
-            frozen_view: freeze.then(|| adapt_view(&computed)),
+            frozen_view: if freeze {
+                Some(adapt_view_for_source(&computed, source_kind)?)
+            } else {
+                None
+            },
         })
     })
     .await
     .map_err(display_error)?
+}
+
+fn evaluate_exposed_for_audition(
+    open: &OpenSession,
+    material_id: &str,
+    start_seconds: f64,
+    freeze: bool,
+    exposure_count: usize,
+) -> Result<(ComputedView, MaterialKind), String> {
+    let source = evaluate_for_audition(open, material_id, start_seconds, false)?;
+    exposure::validate_count(&source, exposure_count)?;
+    let audition = if freeze && source.kind == MaterialKind::Temporal {
+        evaluate_for_audition(open, material_id, start_seconds, true)?
+    } else {
+        Arc::clone(&source)
+    };
+    Ok((
+        exposure::filter(&audition, source.kind, exposure_count)?,
+        source.kind,
+    ))
 }
 
 fn evaluate_for_audition(
@@ -287,7 +365,7 @@ pub fn freeze_material(
     let stores = analysis_stores(&open.loaded, &session).map_err(display_error)?;
     let mut evaluator = Evaluator::new(&session, stores).map_err(display_error)?;
     let view = evaluator.evaluate(&freeze_node_id).map_err(display_error)?;
-    Ok(adapt_view(&view))
+    adapt_view(&view)
 }
 
 fn add_freeze_node(
@@ -592,24 +670,30 @@ fn apply_region_operation_to_session(
             extensions: Extensions::new(),
         });
         region_node_id
-    } else if input_kind == MaterialKind::Static {
-        input_node
     } else {
-        return Err("select a region before transforming a temporal material".into());
+        input_node
     };
 
     let (operation, operation_name, command_kind) = match requested_operation {
-        RegionOperation::FrequencyTransform { mode, amount } => {
+        RegionOperation::FrequencyTransform {
+            mode,
+            amount,
+            pivot_hz,
+        } => {
             let mode = match mode {
                 RegionFrequencyMode::Additive => {
                     FrequencyTransformMode::Additive { delta_hz: amount }
                 }
-                RegionFrequencyMode::Multiplicative => {
-                    FrequencyTransformMode::Multiplicative { ratio: amount }
-                }
+                RegionFrequencyMode::Multiplicative => match pivot_hz {
+                    None | Some(0.0) => FrequencyTransformMode::Multiplicative { ratio: amount },
+                    Some(pivot_hz) => FrequencyTransformMode::MultiplicativeAroundPivot {
+                        ratio: amount,
+                        pivot_hz,
+                    },
+                },
                 RegionFrequencyMode::Exponential => FrequencyTransformMode::Exponential {
                     exponent: amount,
-                    pivot_hz: 440.0,
+                    pivot_hz: pivot_hz.unwrap_or(0.0),
                 },
             };
             (
@@ -725,7 +809,7 @@ fn create_audio_workspace(
         return Err("Audio must contain at least two samples.".into());
     }
 
-    let fft_size = (2..=audio.samples.len().min(2048))
+    let fft_size = (2..=audio.samples.len().min(4096))
         .rev()
         .find(|size| size.is_power_of_two())
         .ok_or("Audio is too short to analyze.")?;
@@ -1107,6 +1191,8 @@ fn session_overview(
         });
     }
 
+    let deleted = deleted_materials(session)?;
+    materials.retain(|material| !deleted.contains(&material.id));
     Ok(SessionOverview {
         session_name: session.session.name.clone(),
         path: if is_saved {
@@ -1118,6 +1204,15 @@ fn session_overview(
         materials,
         frame_extraction_supported: true,
     })
+}
+
+fn deleted_materials(session: &Session) -> Result<BTreeSet<String>, SessionError> {
+    match session.extensions.get(DELETED_MATERIALS) {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+            SessionError::Validation(format!("invalid deleted material catalog: {error}"))
+        }),
+        None => Ok(BTreeSet::new()),
+    }
 }
 
 fn analysis_presentation(
@@ -1421,10 +1516,19 @@ fn evaluate_material(
     let stores = analysis_stores(loaded, session).map_err(display_error)?;
     let mut evaluator = Evaluator::new(session, stores).map_err(display_error)?;
     let computed = evaluator.evaluate(target).map_err(display_error)?;
-    Ok(adapt_view(&computed))
+    adapt_view(&computed)
 }
 
-fn adapt_view(view: &ComputedView) -> MaterialView {
+fn adapt_view(view: &ComputedView) -> Result<MaterialView, String> {
+    adapt_view_for_source(view, view.kind)
+}
+
+fn adapt_view_for_source(
+    view: &ComputedView,
+    source_kind: MaterialKind,
+) -> Result<MaterialView, String> {
+    let ranks = exposure::ranks(view, source_kind)?;
+    let exposure_max = exposure::maximum(&ranks);
     let mut observations = 0usize;
     let mut tracks = BTreeSet::new();
     let mut min_frequency_hz = f64::INFINITY;
@@ -1432,11 +1536,13 @@ fn adapt_view(view: &ComputedView) -> MaterialView {
     let frames: Vec<_> = view
         .frames
         .iter()
-        .map(|frame| {
+        .zip(ranks)
+        .map(|(frame, frame_ranks)| {
             let frame_observations = frame
                 .observations
                 .iter()
-                .map(|computed| {
+                .zip(frame_ranks)
+                .map(|(computed, exposure_rank)| {
                     let observation = &computed.observation;
                     observations += 1;
                     min_frequency_hz = min_frequency_hz.min(observation.frequency_hz);
@@ -1448,6 +1554,8 @@ fn adapt_view(view: &ComputedView) -> MaterialView {
                         frequency_hz: observation.frequency_hz,
                         amplitude: observation.amplitude,
                         track_id: observation.track_id.as_ref().map(ToString::to_string),
+                        exposure_id: exposure::observation_key(computed, source_kind),
+                        exposure_rank,
                     }
                 })
                 .collect();
@@ -1480,7 +1588,7 @@ fn adapt_view(view: &ComputedView) -> MaterialView {
     } else {
         20_000.0
     };
-    MaterialView {
+    Ok(MaterialView {
         is_static: view.kind == MaterialKind::Static,
         time_start_seconds,
         time_end_seconds,
@@ -1489,8 +1597,9 @@ fn adapt_view(view: &ComputedView) -> MaterialView {
         max_frequency_hz,
         track_count: tracks.len(),
         observation_count: observations,
+        exposure_max,
         frames,
-    }
+    })
 }
 
 fn next_region_name(session: &Session, analysis: &Analysis) -> String {
@@ -1610,6 +1719,151 @@ mod tests {
     }
 
     #[test]
+    fn deletion_persists_without_breaking_dependent_materials() {
+        let directory = tempfile::tempdir().unwrap();
+        let audio_path = directory.path().join("source.wav");
+        let mut writer = hound::WavWriter::create(
+            &audio_path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for index in 0..12_000 {
+            let t = index as f32 / 48_000.0;
+            writer
+                .write_sample((12_000.0 * (std::f32::consts::TAU * 440.0 * t).sin()) as i16)
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        let (temporary_directory, path, loaded, overview) =
+            create_audio_workspace(&audio_path).unwrap();
+        let source_id = overview.materials[0].id.clone();
+        let mut open = OpenSession {
+            path,
+            temporary_directory: Some(temporary_directory),
+            loaded,
+        };
+        let derived = apply_region_operation_to_session(
+            &mut open,
+            &source_id,
+            None,
+            RegionOperation::FrequencyTransform {
+                mode: RegionFrequencyMode::Additive,
+                amount: 10.0,
+                pivot_hz: None,
+            },
+        )
+        .unwrap()
+        .material_id;
+        let descendant = extract_frame_from_open_session(&mut open, &derived, 0.1)
+            .unwrap()
+            .material_id;
+
+        let overview = delete_material_from_open_session(&mut open, &source_id).unwrap();
+        assert_eq!(overview.materials.len(), 2);
+        assert_eq!(overview.materials[0].id, derived);
+        assert!(!evaluate_for_audition(&open, &derived, 0.0, false)
+            .unwrap()
+            .frames
+            .is_empty());
+        assert!(delete_material_from_open_session(&mut open, &source_id).is_err());
+        let saved = directory.path().join("saved.spivac");
+        save_open_session_as(&mut open, saved.clone()).unwrap();
+        let reloaded = LoadedSession::open(&saved).unwrap();
+        assert_eq!(
+            session_overview(&reloaded, &saved, true).unwrap().materials[0].id,
+            derived
+        );
+
+        let remaining = delete_material_from_open_session(&mut open, &derived).unwrap();
+        assert_eq!(remaining.materials.len(), 1);
+        assert_eq!(remaining.materials[0].id, descendant);
+        assert!(!evaluate_for_audition(&open, &descendant, 0.0, false)
+            .unwrap()
+            .frames
+            .is_empty());
+        assert!(delete_material_from_open_session(&mut open, &descendant)
+            .unwrap()
+            .materials
+            .is_empty());
+        let reloaded = LoadedSession::open(&saved).unwrap();
+        assert!(session_overview(&reloaded, &saved, true)
+            .unwrap()
+            .materials
+            .is_empty());
+        assert!(reloaded.session.validate().is_ok());
+    }
+
+    #[test]
+    fn exposure_uses_the_same_frame_ranking_for_playback_and_freeze() {
+        let directory = tempfile::tempdir().unwrap();
+        let audio_path = directory.path().join("two-tones.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&audio_path, spec).unwrap();
+        for index in 0..24_000 {
+            let t = index as f32 / 48_000.0;
+            let sample = 12_000.0 * (std::f32::consts::TAU * 440.0 * t).sin()
+                + 6_000.0 * (std::f32::consts::TAU * 880.0 * t).sin();
+            writer.write_sample(sample as i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let (temporary_directory, path, loaded, overview) =
+            create_audio_workspace(&audio_path).unwrap();
+        let open = OpenSession {
+            path,
+            temporary_directory: Some(temporary_directory),
+            loaded,
+        };
+        let source_id = &overview.materials[0].id;
+        let mut session = open.loaded.session.clone();
+        let target = resolve_material_node(&mut session, source_id).unwrap();
+        let view = evaluate_material(&open.loaded, &session, &target).unwrap();
+        assert!(view.exposure_max >= 2);
+        let time = view.frames[view.frames.len() / 2].time_seconds;
+        let before = serde_json::to_string(&open.loaded.session).unwrap();
+        for freeze in [false, true] {
+            let (filtered, source_kind) =
+                evaluate_exposed_for_audition(&open, source_id, time, freeze, 1).unwrap();
+            let adapted = adapt_view_for_source(&filtered, source_kind).unwrap();
+            for frame in &adapted.frames {
+                let source_frame = view
+                    .frames
+                    .iter()
+                    .find(|item| item.time_seconds == frame.time_seconds)
+                    .unwrap();
+                let expected: Vec<_> = source_frame
+                    .observations
+                    .iter()
+                    .filter(|observation| observation.exposure_rank == Some(0))
+                    .map(|observation| &observation.exposure_id)
+                    .collect();
+                let actual: Vec<_> = frame
+                    .observations
+                    .iter()
+                    .map(|observation| &observation.exposure_id)
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+            assert!(filtered
+                .frames
+                .iter()
+                .any(|frame| !frame.observations.is_empty()));
+            let pcm = spivac::rendering::render_material(&filtered, time).unwrap();
+            assert!(pcm.samples.iter().any(|sample| sample.abs() > 0.01));
+        }
+        assert_eq!(serde_json::to_string(&open.loaded.session).unwrap(), before);
+    }
+
+    #[test]
     fn region_operation_request_deserializes_frontend_field_names() {
         let selection: RegionBounds = serde_json::from_value(serde_json::json!({
             "timeStartSeconds": 0.1,
@@ -1635,6 +1889,175 @@ mod tests {
         };
         assert_eq!(fundamental_hz, 220.0);
         assert_eq!(stretch_ratio, 1.5);
+
+        let operation: RegionOperation = serde_json::from_value(serde_json::json!({
+            "kind": "frequency_transform",
+            "mode": "multiplicative",
+            "amount": 0.5,
+            "pivotHz": 330.0,
+        }))
+        .expect("frontend frequency transform request");
+        assert!(matches!(
+            operation,
+            RegionOperation::FrequencyTransform {
+                mode: RegionFrequencyMode::Multiplicative,
+                amount: 0.5,
+                pivot_hz: Some(330.0)
+            }
+        ));
+    }
+
+    #[test]
+    fn material_operations_transform_every_frame_and_survive_reload() {
+        let directory = tempfile::tempdir().unwrap();
+        let audio_path = directory.path().join("material.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&audio_path, spec).unwrap();
+        for index in 0..24_000 {
+            let t = index as f32 / 48_000.0;
+            writer
+                .write_sample((12_000.0 * (std::f32::consts::TAU * 447.0 * t).sin()) as i16)
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+        let (temporary_directory, path, loaded, overview) =
+            create_audio_workspace(&audio_path).unwrap();
+        let source_id = overview.materials[0].id.clone();
+        let mut open = OpenSession {
+            path,
+            temporary_directory: Some(temporary_directory),
+            loaded,
+        };
+        let source = evaluate_for_audition(&open, &source_id, 0.0, false).unwrap();
+        assert!(source.frames.len() > 2);
+        assert!(
+            source
+                .frames
+                .iter()
+                .filter(|frame| !frame.observations.is_empty())
+                .count()
+                > 2
+        );
+
+        let operations: [(RegionOperation, fn(f64) -> f64); 5] = [
+            (
+                RegionOperation::FrequencyTransform {
+                    mode: RegionFrequencyMode::Multiplicative,
+                    amount: 0.5,
+                    pivot_hz: Some(300.0),
+                },
+                |frequency| 300.0 + (frequency - 300.0) * 0.5,
+            ),
+            (
+                RegionOperation::FrequencyTransform {
+                    mode: RegionFrequencyMode::Exponential,
+                    amount: 1.2,
+                    pivot_hz: Some(300.0),
+                },
+                |frequency| 300.0 * (frequency / 300.0).powf(1.2),
+            ),
+            (
+                RegionOperation::FrequencyTransform {
+                    mode: RegionFrequencyMode::Exponential,
+                    amount: 0.5,
+                    pivot_hz: None,
+                },
+                |frequency| frequency.sqrt(),
+            ),
+            (
+                RegionOperation::QuantizeToScale {
+                    scale: QuantizationScale::Chromatic12Tet,
+                    root_frequency_hz: 250.0,
+                },
+                |frequency| {
+                    250.0 * 2.0_f64.powf((12.0 * (frequency / 250.0).log2()).round() / 12.0)
+                },
+            ),
+            (
+                RegionOperation::HarmonicStretch {
+                    fundamental_hz: 200.0,
+                    stretch_ratio: 0.8,
+                },
+                |frequency| 200.0 + (frequency - 200.0) * 0.8,
+            ),
+        ];
+        let mut derived_id = None;
+        for (operation, expected) in operations {
+            let result =
+                apply_region_operation_to_session(&mut open, &source_id, None, operation).unwrap();
+            let reloaded = LoadedSession::open(&open.path).unwrap();
+            let mut session = reloaded.session.clone();
+            let target = resolve_material_node(&mut session, &result.material_id).unwrap();
+            let transformed = evaluate_material(&reloaded, &session, &target).unwrap();
+            assert_eq!(transformed.frames.len(), source.frames.len());
+            for (before, after) in source.frames.iter().zip(&transformed.frames) {
+                assert_eq!(before.timestamp_seconds, after.time_seconds);
+                assert_eq!(before.observations.len(), after.observations.len());
+                for (before, after) in before.observations.iter().zip(&after.observations) {
+                    let expected_frequency = expected(before.observation.frequency_hz);
+                    assert!(
+                        (after.frequency_hz - expected_frequency).abs()
+                            < expected_frequency * 1e-10
+                    );
+                }
+            }
+            assert_eq!(
+                *evaluate_for_audition(&open, &source_id, 0.0, false).unwrap(),
+                *source
+            );
+            derived_id = Some(result.material_id);
+        }
+        let result = apply_region_operation_to_session(
+            &mut open,
+            derived_id.as_deref().unwrap(),
+            None,
+            RegionOperation::HarmonicStretch {
+                fundamental_hz: 200.0,
+                stretch_ratio: 1.0,
+            },
+        )
+        .unwrap();
+        let derived = evaluate_for_audition(&open, &result.material_id, 0.0, false).unwrap();
+        assert_eq!(derived.frames.len(), source.frames.len());
+
+        let region = extract_region_from_open_session(
+            &mut open,
+            &source_id,
+            source.frames.first().unwrap().timestamp_seconds,
+            source.frames.last().unwrap().timestamp_seconds,
+            20.0,
+            20_000.0,
+        )
+        .unwrap();
+        let region_before = evaluate_for_audition(&open, &region.material_id, 0.0, false).unwrap();
+        let transformed = apply_region_operation_to_session(
+            &mut open,
+            &region.material_id,
+            None,
+            RegionOperation::FrequencyTransform {
+                mode: RegionFrequencyMode::Additive,
+                amount: 10.0,
+                pivot_hz: None,
+            },
+        )
+        .unwrap();
+        let region_after =
+            evaluate_for_audition(&open, &transformed.material_id, 0.0, false).unwrap();
+        assert_eq!(region_before.frames.len(), region_after.frames.len());
+        for (before, after) in region_before.frames.iter().zip(&region_after.frames) {
+            assert_eq!(before.observations.len(), after.observations.len());
+            for (before, after) in before.observations.iter().zip(&after.observations) {
+                assert!(
+                    (after.observation.frequency_hz - before.observation.frequency_hz - 10.0).abs()
+                        < 1e-8
+                );
+            }
+        }
     }
 
     #[test]
@@ -1769,6 +2192,7 @@ mod tests {
             RegionOperation::FrequencyTransform {
                 mode: RegionFrequencyMode::Additive,
                 amount: 10.0,
+                pivot_hz: None,
             },
         )
         .expect("apply and persist region transform");
@@ -1868,6 +2292,7 @@ mod tests {
             RegionOperation::FrequencyTransform {
                 mode: RegionFrequencyMode::Additive,
                 amount: 10.0,
+                pivot_hz: None,
             },
             RegionOperation::QuantizeToScale {
                 scale: QuantizationScale::Chromatic12Tet,
@@ -1933,6 +2358,7 @@ mod tests {
             RegionOperation::FrequencyTransform {
                 mode: RegionFrequencyMode::Additive,
                 amount: 10.0,
+                pivot_hz: None,
             },
         )
         .expect("transform static region");
@@ -2000,6 +2426,8 @@ mod tests {
         assert_eq!(overview.path, "Unsaved workspace");
         assert_eq!(overview.materials.len(), 1);
         assert_eq!(overview.materials[0].name, "Bell Tone.wav");
+        assert_eq!(loaded.session.analyses[0].parameters["fft_size"], 4096);
+        assert_eq!(loaded.session.analyses[0].parameters["hop_size"], 512);
         let mut legacy_analysis = loaded.session.analyses[0].clone();
         legacy_analysis.parameters.insert(
             "display_name".into(),
@@ -2062,6 +2490,7 @@ mod tests {
         assert_eq!(saved.path, saved_path.to_string_lossy());
         assert!(open.temporary_directory.is_none());
         let reopened = LoadedSession::open(&saved_path).expect("reopen saved workspace");
+        assert_eq!(reopened.session.analyses[0].parameters["fft_size"], 4096);
         let reopened_overview = session_overview(&reopened, &saved_path, true).unwrap();
         assert!(reopened_overview
             .materials
@@ -2075,5 +2504,30 @@ mod tests {
             reopened_frame.frames[0].time_seconds,
             view.frames[0].time_seconds
         );
+    }
+
+    #[test]
+    fn short_audio_uses_a_smaller_power_of_two_fft() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("short.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for index in 0..3_000 {
+            let sample =
+                (16_000.0 * (std::f32::consts::TAU * 440.0 * index as f32 / 48_000.0).sin()) as i16;
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        let (_, _, loaded, _) = create_audio_workspace(&path).unwrap();
+        assert_eq!(loaded.session.analyses[0].parameters["fft_size"], 2048);
+        assert_eq!(loaded.session.analyses[0].parameters["hop_size"], 512);
     }
 }

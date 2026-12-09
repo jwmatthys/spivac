@@ -7,7 +7,7 @@ const source = await readFile(new URL('../src/auditionShortcuts.ts', import.meta
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
 }).outputText
-const { auditionShortcut } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`)
+const { adjacentFrameTime, auditionShortcut } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`)
 
 const key = (key, options = {}) => ({
   key, code: key === ' ' ? 'Space' : `Key${key.toUpperCase()}`,
@@ -27,4 +27,15 @@ test('F freezes and key repeats or modified shortcuts do not start audition', ()
   assert.equal(auditionShortcut(key('f', { repeat: true }), 'playing'), null)
   assert.equal(auditionShortcut(key(' ', { ctrlKey: true }), 'stopped'), null)
   assert.equal(auditionShortcut(key('x'), 'stopped'), null)
+})
+
+test('freeze stepping chooses adjacent distinct frames from the nearest frame', () => {
+  const frames = [0, 0.1, 0.1, 0.4, 1].map((timeSeconds) => ({ timeSeconds }))
+  assert.equal(adjacentFrameTime(frames, 0.24, 1), 0.4)
+  assert.equal(adjacentFrameTime(frames, 0.25, 1), 0.4)
+  assert.equal(adjacentFrameTime(frames, 0.4, -1), 0.1)
+  assert.equal(adjacentFrameTime(frames, 0.1, 1), 0.4)
+  assert.equal(adjacentFrameTime(frames, 0, -1), null)
+  assert.equal(adjacentFrameTime(frames, 1, 1), null)
+  assert.equal(adjacentFrameTime([], 0, 1), null)
 })

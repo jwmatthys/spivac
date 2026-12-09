@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { message, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import {
   applyRegionOperation,
+  deleteMaterial,
   extractFrame,
   extractRegion,
   getMaterialView,
@@ -17,7 +18,11 @@ import {
 import type { MaterialCategory, MaterialSummary, MaterialView, RegionOperation, SessionOverview } from './sessionApi'
 import { AudioPlayer } from './audioPlayer'
 import type { AuditionState } from './audioPlayer'
-import { auditionShortcut } from './auditionShortcuts'
+import { adjacentFrameTime, auditionShortcut } from './auditionShortcuts'
+import { exposedMaterial, exposureColor, exposureCount, exposureGradientStops, exposureShortcut, initialExposureCount, tracksFromView } from './harmonicExposure'
+import type { Track } from './harmonicExposure'
+import { frequencyPosition, keyboardZoomFactor, materialViewport, timeAtPosition, timePosition, wheelZoomFactor, zoomTimeViewport } from './viewport'
+import type { Viewport } from './viewport'
 import './App.css'
 
 type LayerKey =
@@ -33,7 +38,7 @@ type LayerKey =
   | 'validation'
   | 'debugInformation'
 
-type Marker = { id: number; label: string; position: number }
+type Marker = { id: number; label: string; timeSeconds: number }
 type RegionSelection = {
   timeStartSeconds: number
   timeEndSeconds: number
@@ -58,12 +63,9 @@ type SelectionDrag = {
   handle: SelectionHandle | null
   originalSelection: RegionSelection | null
 }
-type Track = {
-  id: string
-  points: Array<{ timeSeconds: number; frequencyHz: number; amplitude: number }>
-}
 type HoveredTrack = { track: Track; x: number; y: number; frequencyHz: number }
 type TransformDialogId = 'frequency_transform' | 'quantize_to_scale' | 'harmonic_stretch'
+type TransformScope = 'material' | 'region'
 type OperationId =
   | 'extract_region'
   | 'frequency_transform'
@@ -145,12 +147,11 @@ const referenceColors = ['#d6a86f', '#b4a1ed', '#77c9b0', '#db8e93']
 const noteNames = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B']
 const pitchGridFrequencies = [130.81, 164.81, 196, 261.63, 329.63, 392, 440, 523.25, 659.25, 783.99, 880, 1046.5]
 const quantizationToleranceCents = 100
-const exponentialPivotHz = 440
 const operationDescriptors: Record<OperationId, OperationDescriptor> = {
   extract_region: { id: 'extract_region', label: 'Extract Region', requiresSelection: true, available: true, handler: 'extract_region' },
-  frequency_transform: { id: 'frequency_transform', label: 'Frequency Transform', requiresSelection: true, available: true, handler: 'open_frequency_dialog' },
-  quantize_to_scale: { id: 'quantize_to_scale', label: 'Quantize To Scale', requiresSelection: true, available: true, handler: 'open_quantize_dialog' },
-  harmonic_stretch: { id: 'harmonic_stretch', label: 'Harmonic Stretch', requiresSelection: true, available: true, handler: 'open_harmonic_stretch_dialog' },
+  frequency_transform: { id: 'frequency_transform', label: 'Frequency Transform', requiresSelection: false, available: true, handler: 'open_frequency_dialog' },
+  quantize_to_scale: { id: 'quantize_to_scale', label: 'Quantize To Scale', requiresSelection: false, available: true, handler: 'open_quantize_dialog' },
+  harmonic_stretch: { id: 'harmonic_stretch', label: 'Harmonic Stretch', requiresSelection: false, available: true, handler: 'open_harmonic_stretch_dialog' },
   extract_frame: {
     id: 'extract_frame',
     label: 'Extract Frame',
@@ -170,6 +171,7 @@ const regionContextGroups: OperationId[][] = [
 ]
 const noRegionContextGroups: OperationId[][] = [
   ['mark_frame', 'freeze', 'extract_frame'],
+  ['frequency_transform', 'quantize_to_scale', 'harmonic_stretch'],
   ['properties'],
 ]
 const inspectorRegionOperations: OperationId[] = [
@@ -179,41 +181,13 @@ const inspectorRegionOperations: OperationId[] = [
 ]
 
 function frequencyToY(frequencyHz: number, minFrequencyHz: number, maxFrequencyHz: number) {
-  const bounded = Math.max(minFrequencyHz, Math.min(maxFrequencyHz, frequencyHz))
-  const normalized =
-    (Math.log(bounded) - Math.log(minFrequencyHz)) /
-    (Math.log(maxFrequencyHz) - Math.log(minFrequencyHz))
+  const normalized = frequencyPosition(frequencyHz, minFrequencyHz, maxFrequencyHz)
   return PLOT_BOTTOM - normalized * (PLOT_BOTTOM - PLOT_TOP)
 }
 
 function frequencyFromY(y: number, minFrequencyHz: number, maxFrequencyHz: number) {
   const normalized = (y - PLOT_TOP) / (PLOT_BOTTOM - PLOT_TOP)
   return minFrequencyHz * (maxFrequencyHz / minFrequencyHz) ** (1 - normalized)
-}
-
-function tracksFromView(view: MaterialView | undefined): Track[] {
-  if (!view) return []
-  const grouped = new Map<string, Track>()
-  for (const frame of view.frames) {
-    for (const [index, observation] of frame.observations.entries()) {
-      if (!observation.trackId && !view.isStatic) continue
-      const key = view.isStatic ? `frame-${index}` : observation.trackId!
-      const track = grouped.get(key) ?? {
-        id: `track-${grouped.size + 1}`,
-        points: [],
-      }
-      track.points.push({
-        timeSeconds: frame.timeSeconds,
-        frequencyHz: observation.frequencyHz,
-        amplitude: observation.amplitude,
-      })
-      grouped.set(key, track)
-    }
-  }
-  return [...grouped.values()].map((track) => ({
-    ...track,
-    points: track.points.sort((left, right) => left.timeSeconds - right.timeSeconds),
-  }))
 }
 
 function trackPath(
@@ -223,7 +197,7 @@ function trackPath(
   canvasTimeStart: number,
   canvasTimeEnd: number,
 ) {
-  const duration = Math.max(canvasTimeEnd - canvasTimeStart, 0.001)
+  const duration = canvasTimeEnd - canvasTimeStart
   return track.points.map((point, index) => {
     const position = (point.timeSeconds - canvasTimeStart) / duration
     const x = PLOT_LEFT + position * (PLOT_RIGHT - PLOT_LEFT)
@@ -252,7 +226,7 @@ function selectionFromPoints(
   }
   const [left, right] = boundedRange(start.x, end.x, PLOT_LEFT, PLOT_RIGHT)
   const [top, bottom] = boundedRange(start.y, end.y, PLOT_TOP, PLOT_BOTTOM)
-  const timeDuration = Math.max(timeEndSeconds - timeStartSeconds, 0.001)
+  const timeDuration = timeEndSeconds - timeStartSeconds
   return {
     timeStartSeconds:
       timeStartSeconds + ((left - PLOT_LEFT) / (PLOT_RIGHT - PLOT_LEFT)) * timeDuration,
@@ -270,7 +244,7 @@ function selectionGeometry(
   minFrequencyHz: number,
   maxFrequencyHz: number,
 ) {
-  const timeDuration = Math.max(timeEndSeconds - timeStartSeconds, 0.001)
+  const timeDuration = timeEndSeconds - timeStartSeconds
   const x = PLOT_LEFT + ((selection.timeStartSeconds - timeStartSeconds) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)
   const right = PLOT_LEFT + ((selection.timeEndSeconds - timeStartSeconds) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)
   const y = frequencyToY(selection.maxFrequencyHz, minFrequencyHz, maxFrequencyHz)
@@ -285,7 +259,7 @@ function selectionFromGeometry(
   minFrequencyHz: number,
   maxFrequencyHz: number,
 ): RegionSelection {
-  const timeDuration = Math.max(timeEndSeconds - timeStartSeconds, 0.001)
+  const timeDuration = timeEndSeconds - timeStartSeconds
   return {
     timeStartSeconds:
       timeStartSeconds + ((geometry.x - PLOT_LEFT) / (PLOT_RIGHT - PLOT_LEFT)) * timeDuration,
@@ -350,6 +324,7 @@ function selectionAfterDrag(
   timeEndSeconds: number,
   minFrequencyHz: number,
   maxFrequencyHz: number,
+  extent: Viewport,
 ): RegionSelection {
   const originalGeometry = selectionGeometry(
     original,
@@ -362,17 +337,20 @@ function selectionAfterDrag(
   let right = left + originalGeometry.width
   let top = originalGeometry.y
   let bottom = top + originalGeometry.height
+  const dragViewport = { ...extent, timeStartSeconds, timeEndSeconds }
+  const minimumX = PLOT_LEFT + timePosition(extent.timeStartSeconds, dragViewport) * (PLOT_RIGHT - PLOT_LEFT)
+  const maximumX = PLOT_LEFT + timePosition(extent.timeEndSeconds, dragViewport) * (PLOT_RIGHT - PLOT_LEFT)
 
   if (handle === 'move') {
     const width = right - left
     const height = bottom - top
-    left = Math.max(PLOT_LEFT, Math.min(PLOT_RIGHT - width, left + end.x - start.x))
+    left = Math.max(minimumX, Math.min(maximumX - width, left + end.x - start.x))
     top = Math.max(PLOT_TOP, Math.min(PLOT_BOTTOM - height, top + end.y - start.y))
     right = left + width
     bottom = top + height
   } else {
-    if (handle.includes('left')) left = Math.max(PLOT_LEFT, Math.min(end.x, right - MIN_SELECTION_SIZE))
-    if (handle.includes('right')) right = Math.min(PLOT_RIGHT, Math.max(end.x, left + MIN_SELECTION_SIZE))
+    if (handle.includes('left')) left = Math.max(minimumX, Math.min(end.x, right - MIN_SELECTION_SIZE))
+    if (handle.includes('right')) right = Math.min(maximumX, Math.max(end.x, left + MIN_SELECTION_SIZE))
     if (handle.includes('top')) top = Math.max(PLOT_TOP, Math.min(end.y, bottom - MIN_SELECTION_SIZE))
     if (handle.includes('bottom')) bottom = Math.min(PLOT_BOTTOM, Math.max(end.y, top + MIN_SELECTION_SIZE))
   }
@@ -392,6 +370,11 @@ function pitchName(frequencyHz: number) {
   const cents = Math.round((midi - nearestMidi) * 100)
   const name = `${noteNames[(nearestMidi % 12 + 12) % 12]}${Math.floor(nearestMidi / 12) - 1}`
   return { name, cents }
+}
+
+function formatAxisTime(time: number, duration: number) {
+  const decimals = Math.max(1, Math.min(6, Math.ceil(-Math.log10(duration / 4))))
+  return time.toFixed(decimals)
 }
 
 function materialTypeLabel(category: MaterialCategory) {
@@ -428,10 +411,14 @@ function App() {
   const [overview, setOverview] = useState<SessionOverview | null>(null)
   const [activeId, setActiveId] = useState<string | null>(null)
   const [activeView, setActiveView] = useState<MaterialView | undefined>()
+  const [visibleHarmonics, setVisibleHarmonics] = useState(0)
+  const [viewport, setViewport] = useState<Viewport | null>(null)
   const [referenceIds, setReferenceIds] = useState<string[]>([])
   const [referenceViews, setReferenceViews] = useState<Record<string, MaterialView>>({})
   const [layers, setLayers] = useState(initialLayers)
   const [playhead, setPlayhead] = useState(0)
+  const playheadRef = useRef(playhead)
+  playheadRef.current = playhead
   const [markers, setMarkers] = useState<Marker[]>([])
   const [labelMode, setLabelMode] = useState<'pitch' | 'frequency'>('pitch')
   const [inspectorVisible, setInspectorVisible] = useState(true)
@@ -442,8 +429,11 @@ function App() {
   const [selectionHover, setSelectionHover] = useState<SelectionHandle | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [transformDialog, setTransformDialog] = useState<TransformDialogId | null>(null)
+  const [transformScope, setTransformScope] = useState<TransformScope>('material')
   const [frequencyMode, setFrequencyMode] = useState<'additive' | 'multiplicative' | 'exponential'>('additive')
   const [frequencyAmount, setFrequencyAmount] = useState('0')
+  const [multiplicativePivotHz, setMultiplicativePivotHz] = useState('0')
+  const [exponentialPivotHz, setExponentialPivotHz] = useState('0')
   const [selectedScale, setSelectedScale] = useState<Extract<RegionOperation, { kind: 'quantize_to_scale' }>['scale']>('major')
   const [rootNote, setRootNote] = useState('C')
   const [fundamentalHz, setFundamentalHz] = useState('440')
@@ -455,22 +445,33 @@ function App() {
   const [notice, setNotice] = useState('')
   const [auditionState, setAuditionState] = useState<AuditionState>('stopped')
   const player = useRef<AudioPlayer | null>(null)
+  const auditionRequest = useRef<{ start: number; freeze: boolean } | null>(null)
   const noticeTimeout = useRef<number | undefined>()
   const selectionDrag = useRef<SelectionDrag | null>(null)
   const viewRequest = useRef(0)
+  const deletingMaterial = useRef(false)
+  const canvasRef = useRef<SVGSVGElement | null>(null)
+  const pointerClientX = useRef<number | null>(null)
 
   const materials = overview?.materials ?? []
   const activeMaterial = materials.find((material) => material.id === activeId)
   const referenceMaterials = materials.filter(
     (material) => referenceIds.includes(material.id) && material.id !== activeMaterial?.id,
   )
-  const activeTracks = tracksFromView(activeView)
-  // Give zero-duration material a display-only time window; its stored duration remains zero.
-  const timeStart = activeView?.isStatic ? Math.max(0, activeView.timeStartSeconds - 0.5) : (activeView?.timeStartSeconds ?? 0)
-  const timeEnd = activeView?.isStatic ? timeStart + 1 : (activeView?.timeEndSeconds ?? (activeMaterial?.durationSeconds ?? 0))
-  const timeDuration = Math.max(timeEnd - timeStart, 0.001)
-  const minFrequency = activeView?.minFrequencyHz ?? 20
-  const maxFrequency = activeView?.maxFrequencyHz ?? 20_000
+  const displayedMaterial = useMemo(
+    () => activeView ? exposedMaterial(activeView, visibleHarmonics) : undefined,
+    [activeView, visibleHarmonics],
+  )
+  const activeTracks = useMemo(() => tracksFromView(displayedMaterial), [displayedMaterial])
+  const extent = activeView ? materialViewport(activeView) : null
+  const displayedViewport = viewport ?? extent ?? {
+    timeStartSeconds: 0, timeEndSeconds: 1, frequencyMinHz: 20, frequencyMaxHz: 20_000,
+  }
+  const timeStart = displayedViewport.timeStartSeconds
+  const timeEnd = displayedViewport.timeEndSeconds
+  const timeDuration = timeEnd - timeStart
+  const minFrequency = displayedViewport.frequencyMinHz
+  const maxFrequency = displayedViewport.frequencyMaxHz
   const displayedSelection = selectionPreview ?? regionSelection
   const selectedGeometry = displayedSelection
     ? selectionGeometry(displayedSelection, timeStart, timeEnd, minFrequency, maxFrequency)
@@ -484,7 +485,7 @@ function App() {
     : selectionDrag.current?.handle
       ? 'is-resizing'
       : ''
-  const playheadPosition = `calc(8.5% + ${playhead * 89.5}%)`
+  const playheadFraction = timePosition(playhead, displayedViewport)
 
   function announce(message: string) {
     setNotice(message)
@@ -492,8 +493,9 @@ function App() {
     noticeTimeout.current = window.setTimeout(() => setNotice(''), 3500)
   }
 
-  async function loadMaterial(materialId: string, session = overview): Promise<boolean> {
+  async function loadMaterial(materialId: string, session = overview, resetPlayhead = false): Promise<boolean> {
     player.current?.stop()
+    auditionRequest.current = null
     setActiveId(materialId)
     setActiveView(undefined)
     setReferenceIds((current) => current.filter((id) => id !== materialId))
@@ -505,14 +507,25 @@ function App() {
     setFrozenView(null)
     setFrozenAt(null)
     selectionDrag.current = null
+    pointerClientX.current = null
     const request = ++viewRequest.current
     const material = session?.materials.find((item) => item.id === materialId)
     if (!material) return false
     try {
       const view = await getMaterialView(materialId)
       if (request === viewRequest.current) {
+        const newExtent = materialViewport(view)
+        const previousExtent = activeView ? materialViewport(activeView) : null
+        const previousPosition = previousExtent ? Math.max(0, Math.min(1, timePosition(playhead, previousExtent))) : 0
+        const newPlayhead = resetPlayhead ? view.timeStartSeconds
+          : activeId === materialId && activeView ? playhead : timeAtPosition(previousPosition, newExtent)
+        setPlayhead(view.isStatic ? view.timeStartSeconds
+          : Math.max(view.timeStartSeconds, Math.min(view.timeEndSeconds, newPlayhead)))
+        setViewport((current) => activeId === materialId && !resetPlayhead && current
+          ? { ...zoomTimeViewport(current, newExtent, 0.5, 1), frequencyMinHz: newExtent.frequencyMinHz, frequencyMaxHz: newExtent.frequencyMaxHz }
+          : newExtent)
         setActiveView(view)
-        if (view.isStatic) setPlayhead(view.timeStartSeconds - Math.max(0, view.timeStartSeconds - 0.5))
+        setVisibleHarmonics(initialExposureCount(view))
         return true
       }
     } catch (error) {
@@ -522,7 +535,54 @@ function App() {
   }
 
   async function chooseMaterial(materialId: string) {
+    if (busy) return
     await loadMaterial(materialId)
+  }
+
+  async function handleDeleteMaterial() {
+    if (!activeMaterial || busy || deletingMaterial.current) return
+    deletingMaterial.current = true
+    const material = activeMaterial
+    const index = materials.findIndex((item) => item.id === material.id)
+    try {
+      setBusy(true)
+      const session = await deleteMaterial(material.id)
+      viewRequest.current += 1
+      setOverview(session)
+      setReferenceIds((current) => current.filter((id) => id !== material.id))
+      setReferenceViews((current) => {
+        const remaining = { ...current }
+        delete remaining[material.id]
+        return remaining
+      })
+      const next = session.materials[Math.min(index, session.materials.length - 1)]
+      if (next) {
+        if (!(await loadMaterial(next.id, session, true))) return
+      } else {
+        player.current?.stop()
+        auditionRequest.current = null
+        setActiveId(null)
+        setActiveView(undefined)
+        setViewport(null)
+        setVisibleHarmonics(0)
+        setPlayhead(0)
+        setHoveredTrack(null)
+        setRegionSelection(null)
+        setSelectionPreview(null)
+        setSelectionHover(null)
+        setContextMenu(null)
+        setFrozenView(null)
+        setFrozenAt(null)
+        selectionDrag.current = null
+        pointerClientX.current = null
+      }
+      announce(`Deleted ${material.name}.`)
+    } catch (error) {
+      announce(`Could not delete material: ${String(error)}`)
+    } finally {
+      deletingMaterial.current = false
+      setBusy(false)
+    }
   }
 
   async function handleSaveSession(): Promise<boolean> {
@@ -569,6 +629,21 @@ function App() {
       }
     }
   }, [])
+
+  useEffect(() => {
+    if (auditionState === 'stopped') return
+    let frame: number
+    const update = () => {
+      const position = player.current?.getPosition()
+      if (position !== null && position !== undefined) {
+        playheadRef.current = position
+        setPlayhead(position)
+      }
+      frame = window.requestAnimationFrame(update)
+    }
+    frame = window.requestAnimationFrame(update)
+    return () => window.cancelAnimationFrame(frame)
+  }, [auditionState])
 
   useEffect(() => {
     if (!desktopAppAvailable || !overview || overview.isSaved) return
@@ -620,7 +695,7 @@ function App() {
       setReferenceViews({})
       setPlayhead(0)
       if (session.materials[0]) {
-        await loadMaterial(session.materials[0].id, session)
+        await loadMaterial(session.materials[0].id, session, true)
       } else {
         setActiveId(null)
         setActiveView(undefined)
@@ -655,7 +730,7 @@ function App() {
       setReferenceViews({})
       setPlayhead(0)
       if (session.materials[0]) {
-        await loadMaterial(session.materials[0].id, session)
+        await loadMaterial(session.materials[0].id, session, true)
       } else {
         setActiveId(null)
         setActiveView(undefined)
@@ -691,6 +766,7 @@ function App() {
   }
 
   async function toggleReference(materialId: string) {
+    if (busy) return
     if (referenceIds.includes(materialId)) {
       setReferenceIds((current) => current.filter((id) => id !== materialId))
       return
@@ -718,6 +794,45 @@ function App() {
     }
   }
 
+  function canvasFocus(clientX: number): number {
+    const bounds = canvasRef.current?.getBoundingClientRect()
+    if (!bounds || bounds.width <= 0) return 0.5
+    const x = ((clientX - bounds.left) / bounds.width) * 1000
+    return Math.max(0, Math.min(1, (x - PLOT_LEFT) / (PLOT_RIGHT - PLOT_LEFT)))
+  }
+
+  function zoomAt(focus: number, factor: number) {
+    if (!extent || selectionDrag.current) return
+    setViewport((current) => zoomTimeViewport(current ?? extent, extent, focus, factor))
+  }
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas || !activeView) return
+    function onWheel(event: WheelEvent) {
+      if (event.ctrlKey || event.metaKey || selectionDrag.current) return
+      const delta = event.deltaY || event.deltaX
+      if (!delta) return
+      event.preventDefault()
+      pointerClientX.current = event.clientX
+      zoomAt(canvasFocus(event.clientX), wheelZoomFactor(delta, event.deltaMode))
+    }
+    canvas.addEventListener('wheel', onWheel, { passive: false })
+    return () => canvas.removeEventListener('wheel', onWheel)
+  }, [activeView, viewport])
+
+  useEffect(() => {
+    setHoveredTrack((previous) => {
+      if (!previous) return null
+      const position = Math.max(0, Math.min(1, (previous.x - PLOT_LEFT) / (PLOT_RIGHT - PLOT_LEFT)))
+      const time = timeStart + position * timeDuration
+      const point = previous.track.points.reduce((best, candidate) =>
+        Math.abs(candidate.timeSeconds - time) < Math.abs(best.timeSeconds - time) ? candidate : best,
+      )
+      return { ...previous, y: frequencyToY(point.frequencyHz, minFrequency, maxFrequency), frequencyHz: point.frequencyHz }
+    })
+  }, [timeStart, timeEnd, minFrequency, maxFrequency])
+
   function beginCanvasPointer(event: ReactPointerEvent<SVGSVGElement>) {
     if (!activeView || event.button !== 0 || !event.isPrimary) return
     const point = canvasPoint(event)
@@ -740,8 +855,10 @@ function App() {
   }
 
   function moveCanvasPointer(event: ReactPointerEvent<SVGSVGElement>) {
+    if (!extent) return
     const drag = selectionDrag.current
     const point = canvasPoint(event)
+    pointerClientX.current = event.clientX
     if (!drag || drag.pointerId !== event.pointerId) {
       setSelectionHover(
         activeSelectionGeometry ? selectionHandleAt(point, activeSelectionGeometry) : null,
@@ -761,6 +878,7 @@ function App() {
             timeEnd,
             minFrequency,
             maxFrequency,
+            extent,
           ),
         )
       }
@@ -775,6 +893,7 @@ function App() {
   }
 
   function finishCanvasPointer(event: ReactPointerEvent<SVGSVGElement>) {
+    if (!extent) return
     const drag = selectionDrag.current
     if (!drag || drag.pointerId !== event.pointerId) return
     const point = canvasPoint(event)
@@ -792,6 +911,7 @@ function App() {
             timeEnd,
             minFrequency,
             maxFrequency,
+            extent,
           ),
         )
       }
@@ -807,7 +927,7 @@ function App() {
       setContextMenu(null)
       announce('Region selected. Press X to extract.')
     } else {
-      setPlayhead(Math.max(0, Math.min(1, (point.x - PLOT_LEFT) / (PLOT_RIGHT - PLOT_LEFT))))
+      seekToPosition(Math.max(0, Math.min(1, (point.x - PLOT_LEFT) / (PLOT_RIGHT - PLOT_LEFT))))
     }
   }
 
@@ -835,6 +955,33 @@ function App() {
       y: frequencyToY(point.frequencyHz, minFrequency, maxFrequency),
       frequencyHz: point.frequencyHz,
     })
+  }
+
+  function seekToPosition(position: number) {
+    if (!activeView) return
+    const time = timeAtPosition(position, displayedViewport)
+    seekToTime(activeView.isStatic ? activeView.timeStartSeconds
+      : Math.max(activeView.timeStartSeconds, Math.min(activeView.timeEndSeconds, time)))
+  }
+
+  function seekToTime(time: number) {
+    if (!activeView) return
+    const freeze = auditionRequest.current?.freeze === true
+    const playing = player.current && player.current.getState() !== 'stopped'
+    if (freeze || (playing && !activeView.isStatic && time < activeView.timeEndSeconds)) {
+      if (freeze || player.current?.getPosition() == null) {
+        playheadRef.current = time
+        setPlayhead(time)
+      }
+      void startAudition(freeze, false, visibleHarmonics, time)
+      return
+    }
+    if (playing && !activeView.isStatic && time >= activeView.timeEndSeconds) {
+      player.current?.stop()
+      auditionRequest.current = null
+    }
+    playheadRef.current = time
+    setPlayhead(time)
   }
 
   async function extractActiveSelection() {
@@ -874,7 +1021,7 @@ function App() {
   function showContextMenu(event: ReactMouseEvent<HTMLDivElement>) {
     event.preventDefault()
     const withRegion = Boolean(regionSelection)
-    const menuHeight = withRegion ? 245 : 165
+    const menuHeight = withRegion ? 245 : 265
     setContextMenu({
       x: Math.max(8, Math.min(event.clientX, window.innerWidth - 232)),
       y: Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8)),
@@ -882,13 +1029,14 @@ function App() {
     })
   }
 
-  function openTransformDialog(id: TransformDialogId) {
+  function openTransformDialog(id: TransformDialogId, scope: TransformScope) {
     setDialogError('')
+    setTransformScope(scope)
     setTransformDialog(id)
     setContextMenu(null)
   }
 
-  async function startAudition(freeze: boolean, fromBeginning = false) {
+  async function startAudition(freeze: boolean, fromBeginning = false, count = visibleHarmonics, startOverride?: number, preservePosition = false) {
     if (!activeMaterial || !activeView || busy) {
       announce('Select a loaded material before auditioning.')
       return
@@ -897,32 +1045,70 @@ function App() {
       announce('Audio audition requires the SPIVAC desktop app.')
       return
     }
-    const start = fromBeginning ? activeView.timeStartSeconds : timeAtPlayhead
+    if (!activeView.isStatic && activeView.exposureMax === 0) {
+      announce('This material has no tracked trajectories to audition.')
+      return
+    }
+    const start = startOverride ?? (fromBeginning || activeView.isStatic ? activeView.timeStartSeconds : playheadRef.current)
+    const request = { start, freeze }
+    auditionRequest.current = request
+    setFrozenView(null)
+    setFrozenAt(null)
     try {
       const audioPlayer = player.current ?? new AudioPlayer(
         setAuditionState,
         () => new AudioContext(),
         (message) => announce(`Could not audition material: ${message}`),
+        (position) => {
+          playheadRef.current = position
+          setPlayhead(position)
+        },
       )
       player.current = audioPlayer
-      const result = await audioPlayer.play(() => renderMaterial(activeMaterial.id, start, freeze))
+      const result = await audioPlayer.play(
+        () => renderMaterial(activeMaterial.id, start, freeze, count),
+        {
+          preservePosition,
+          timeline: {
+            startSeconds: start,
+            endSeconds: activeView.timeEndSeconds,
+            advances: !freeze && !activeView.isStatic && activeView.frames.length > 1 &&
+              activeView.timeEndSeconds > activeView.timeStartSeconds,
+          },
+        },
+      )
       if (result?.frozenView) {
         setFrozenView(result.frozenView)
         setFrozenAt(start)
       }
     } catch (error) {
+      if (auditionRequest.current === request) auditionRequest.current = null
       announce(`Could not audition material: ${String(error)}`)
     }
   }
 
-  function runOperation(id: OperationId) {
+  function changeExposure(change: number) {
+    if (!activeView) return
+    const count = exposureCount(visibleHarmonics, change, activeView.exposureMax)
+    if (count === visibleHarmonics) return
+    setVisibleHarmonics(count)
+    setHoveredTrack(null)
+    setFrozenView(null)
+    setFrozenAt(null)
+    const request = auditionRequest.current
+    if (request && player.current && (request.freeze || player.current.getState() !== 'stopped')) {
+      void startAudition(request.freeze, false, count, request.start, !request.freeze)
+    }
+  }
+
+  function runOperation(id: OperationId, scope: TransformScope = regionSelection ? 'region' : 'material') {
     const operation = operationDescriptors[id]
     setContextMenu(null)
     if (!operation.available) {
       announce(operation.unavailableReason ?? 'Operation not yet implemented.')
       return
     }
-    if (operation.requiresSelection && !regionSelection && !(activeView?.isStatic && inspectorRegionOperations.includes(id))) {
+    if (operation.requiresSelection && !regionSelection) {
       announce('Select a region before using this operation.')
       return
     }
@@ -931,18 +1117,18 @@ function App() {
         void extractActiveSelection()
         break
       case 'open_frequency_dialog':
-        openTransformDialog('frequency_transform')
+        openTransformDialog('frequency_transform', scope)
         break
       case 'open_quantize_dialog':
-        openTransformDialog('quantize_to_scale')
+        openTransformDialog('quantize_to_scale', scope)
         break
       case 'open_harmonic_stretch_dialog':
-        openTransformDialog('harmonic_stretch')
+        openTransformDialog('harmonic_stretch', scope)
         break
       case 'mark_frame':
         setMarkers((current) => [
           ...current,
-          { id: Date.now(), label: String.fromCharCode(65 + (current.length % 26)), position: playhead },
+          { id: Date.now(), label: String.fromCharCode(65 + (current.length % 26)), timeSeconds: timeAtPlayhead },
         ])
         announce('Marker added to the timeline.')
         break
@@ -965,15 +1151,25 @@ function App() {
   }
 
   async function applyTransform() {
-    if (!activeMaterial || (!regionSelection && !activeView?.isStatic) || !transformDialog || busy) return
+    if (!activeMaterial || !activeView || !transformDialog || busy) return
+    if (transformScope === 'region' && !regionSelection) {
+      setDialogError('Select a region before applying this operation.')
+      return
+    }
     let operation: RegionOperation
     if (transformDialog === 'frequency_transform') {
       const amount = Number(frequencyAmount)
-      if (!Number.isFinite(amount) || (frequencyMode !== 'additive' && amount <= 0)) {
+      if (!frequencyAmount.trim() || !Number.isFinite(amount) || (frequencyMode !== 'additive' && amount <= 0)) {
         setDialogError(frequencyMode === 'additive' ? 'Enter a finite frequency amount.' : 'Enter a value greater than zero.')
         return
       }
-      operation = { kind: 'frequency_transform', mode: frequencyMode, amount }
+      const pivotText = frequencyMode === 'multiplicative' ? multiplicativePivotHz : exponentialPivotHz
+      const pivot = Number(pivotText)
+      if (frequencyMode !== 'additive' && (!pivotText.trim() || !Number.isFinite(pivot) || pivot < 0)) {
+        setDialogError('Pivot must be zero or greater.')
+        return
+      }
+      operation = { kind: 'frequency_transform', mode: frequencyMode, amount, ...(frequencyMode === 'additive' ? {} : { pivotHz: pivot }) }
     } else if (transformDialog === 'quantize_to_scale') {
       const noteIndex = noteNames.indexOf(rootNote)
       if (noteIndex < 0) {
@@ -996,7 +1192,7 @@ function App() {
     }
     try {
       setBusy(true)
-      const result = await applyRegionOperation(activeMaterial.id, regionSelection, operation)
+      const result = await applyRegionOperation(activeMaterial.id, transformScope === 'region' ? regionSelection : null, operation)
       setOverview(result.overview)
       setRegionSelection(null)
       setTransformDialog(null)
@@ -1038,6 +1234,13 @@ function App() {
       target?.tagName === 'TEXTAREA' ||
       target?.tagName === 'SELECT'
     ) return
+    if ((event.key === 'Delete' || event.key === 'Backspace') &&
+        !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey &&
+        !transformDialog) {
+      event.preventDefault()
+      if (!event.repeat) void handleDeleteMaterial()
+      return
+    }
     if (event.key === 'Tab') {
       event.preventDefault()
       setLabelMode((current) => (current === 'pitch' ? 'frequency' : 'pitch'))
@@ -1047,18 +1250,49 @@ function App() {
       setInspectorVisible((visible) => !visible)
       return
     }
+    if (event.key.toLowerCase() === 'w' && !event.repeat && !event.shiftKey &&
+        !event.metaKey && !event.ctrlKey && !event.altKey && !transformDialog) {
+      if (activeView?.frames.length) {
+        event.preventDefault()
+        seekToTime(activeView.frames[0].timeSeconds)
+      }
+      return
+    }
+    const exposureChange = exposureShortcut(event)
+    if (exposureChange && activeView && !transformDialog) {
+      event.preventDefault()
+      changeExposure(exposureChange)
+      return
+    }
+    const zoomFactor = keyboardZoomFactor(event)
+    if (zoomFactor !== null) {
+      if (!activeView) return
+      event.preventDefault()
+      const focus = pointerClientX.current === null ? 0.5 : canvasFocus(pointerClientX.current)
+      zoomAt(focus, zoomFactor)
+      return
+    }
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
       event.preventDefault()
+      if (!activeView || !extent) return
       const direction = event.key === 'ArrowLeft' ? -1 : 1
+      const freezeActive = auditionRequest.current?.freeze === true
       if (event.shiftKey) {
-        const ordered = [...markers].sort((a, b) => a.position - b.position)
+        const ordered = [...markers].sort((a, b) => a.timeSeconds - b.timeSeconds)
+        const epsilon = (extent.timeEndSeconds - extent.timeStartSeconds) * 0.001
         const marker = direction < 0
-          ? [...ordered].reverse().find((item) => item.position < playhead - 0.001)
-          : ordered.find((item) => item.position > playhead + 0.001)
-        if (marker) setPlayhead(marker.position)
+          ? [...ordered].reverse().find((item) => item.timeSeconds < playheadRef.current - epsilon)
+          : ordered.find((item) => item.timeSeconds > playheadRef.current + epsilon)
+        if (marker) seekToTime(Math.max(activeView.timeStartSeconds, Math.min(activeView.timeEndSeconds, marker.timeSeconds)))
         return
       }
-      setPlayhead((position) => Math.max(0, Math.min(1, position + direction * 0.0125)))
+      if (freezeActive) {
+        const time = adjacentFrameTime(activeView.frames, playheadRef.current, direction)
+        if (time !== null) seekToTime(time)
+        return
+      }
+      const step = (extent.timeEndSeconds - extent.timeStartSeconds) * 0.0125
+      seekToTime(Math.max(activeView.timeStartSeconds, Math.min(activeView.timeEndSeconds, playheadRef.current + direction * step)))
       return
     }
     const audition = auditionShortcut(event, player.current?.getState() ?? 'stopped')
@@ -1066,6 +1300,9 @@ function App() {
       event.preventDefault()
       if (audition === 'stop') {
         player.current?.stop()
+        auditionRequest.current = null
+        setFrozenView(null)
+        setFrozenAt(null)
       } else {
         void startAudition(audition === 'freeze', audition === 'restart')
       }
@@ -1074,7 +1311,7 @@ function App() {
     if (event.key.toLowerCase() === 'm' && !event.metaKey && !event.ctrlKey && !event.altKey) {
       setMarkers((current) => [
         ...current,
-        { id: Date.now(), label: String.fromCharCode(65 + (current.length % 26)), position: playhead },
+        { id: Date.now(), label: String.fromCharCode(65 + (current.length % 26)), timeSeconds: timeAtPlayhead },
       ])
       announce('Marker added to the timeline.')
       return
@@ -1111,7 +1348,7 @@ function App() {
     material.id,
     referenceColors[index % referenceColors.length],
   ]))
-  const timeAtPlayhead = activeView?.isStatic ? activeView.timeStartSeconds : timeStart + playhead * timeDuration
+  const timeAtPlayhead = activeView?.isStatic ? activeView.timeStartSeconds : playhead
 
   return (
     <div className="app-shell">
@@ -1297,6 +1534,7 @@ function App() {
             <div className="canvas-plot" onContextMenu={showContextMenu}>
               {activeView ? (
                 <svg
+                  ref={canvasRef}
                   className={`spectral-svg${selectionCursor ? ` selection-cursor-${selectionCursor}` : ''}`}
                   viewBox="0 0 1000 560"
                   preserveAspectRatio="none"
@@ -1304,9 +1542,13 @@ function App() {
                   aria-label={`Spectral canvas for ${activeMaterial?.name}; time on the horizontal axis and frequency on the vertical axis`}
                   onPointerDown={beginCanvasPointer}
                   onPointerMove={moveCanvasPointer}
+                  onPointerEnter={(event) => { pointerClientX.current = event.clientX }}
                   onPointerUp={finishCanvasPointer}
                   onPointerCancel={cancelCanvasPointer}
-                  onPointerLeave={() => setSelectionHover(null)}
+                  onPointerLeave={() => {
+                    pointerClientX.current = null
+                    setSelectionHover(null)
+                  }}
                 >
                   <defs>
                     <linearGradient id="active-track-glow" x1="0" x2="0" y1="0" y2="1">
@@ -1341,7 +1583,7 @@ function App() {
                     return (
                       <g key={position}>
                         <line className="time-grid-line" x1={x} x2={x} y1={PLOT_TOP} y2={PLOT_BOTTOM} />
-                        <text className="time-axis-label" x={x} y={PLOT_BOTTOM + 24} textAnchor="middle">{time.toFixed(1)}s</text>
+                        <text className="time-axis-label" x={x} y={PLOT_BOTTOM + 24} textAnchor="middle">{formatAxisTime(time, timeDuration)}s</text>
                       </g>
                     )
                   })}
@@ -1365,18 +1607,36 @@ function App() {
                         </g>
                       )
                     })}
-                    {activeTracks.map((track) => {
+                    {activeTracks.map((track, trackIndex) => {
                       const d = trackPath(track, minFrequency, maxFrequency, timeStart, timeEnd)
                       const first = track.points[0]
+                      const last = track.points[track.points.length - 1]
+                      const colors = track.points.map((point) => exposureColor(point.exposureRank, point.frameExposureCount))
+                      const gradient = last.timeSeconds > first.timeSeconds && colors.some((color) => color !== colors[0])
+                      const gradientId = `active-track-rank-${trackIndex}`
+                      const stroke = gradient ? `url(#${gradientId})` : colors[0]
                       return (
                         <g key={track.id}>
+                          {gradient && (
+                            <defs>
+                              <linearGradient id={gradientId} gradientUnits="userSpaceOnUse"
+                                x1={PLOT_LEFT + ((first.timeSeconds - timeStart) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)}
+                                x2={PLOT_LEFT + ((last.timeSeconds - timeStart) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)}
+                                y1="0" y2="0">
+                                {exposureGradientStops(track.points).map((stop, index) => (
+                                  <stop key={index} offset={(stop.timeSeconds - first.timeSeconds) / (last.timeSeconds - first.timeSeconds)}
+                                    stopColor={stop.color} />
+                                ))}
+                              </linearGradient>
+                            </defs>
+                          )}
                           {track.points.length === 1 && (
                             <circle cx={PLOT_LEFT + ((first.timeSeconds - timeStart) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)}
                               cy={frequencyToY(first.frequencyHz, minFrequency, maxFrequency)}
-                              r="4" fill={hoveredTrack?.track.id === track.id ? '#f5fbfc' : '#78d8ed'}
+                              r="4" fill={hoveredTrack?.track.id === track.id ? '#f5fbfc' : colors[0]}
                               onPointerMove={(event) => updateHoveredTrack(event, track)} onPointerLeave={() => setHoveredTrack(null)} />
                           )}
-                          <path d={d} fill="none" stroke={hoveredTrack?.track.id === track.id ? '#f5fbfc' : '#78d8ed'}
+                          <path d={d} fill="none" stroke={hoveredTrack?.track.id === track.id ? '#f5fbfc' : stroke}
                             strokeWidth={hoveredTrack?.track.id === track.id ? '2.7' : '1.8'} strokeOpacity="0.94"
                             strokeLinecap="round" vectorEffect="non-scaling-stroke" />
                           <path d={d} fill="none" stroke="transparent" strokeWidth="16" pointerEvents="stroke"
@@ -1384,7 +1644,8 @@ function App() {
                           {layers.observationPoints && track.points.map((point, index) => (
                             <circle className="observation-point" key={`${track.id}-${index}`}
                               cx={PLOT_LEFT + ((point.timeSeconds - timeStart) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)}
-                              cy={frequencyToY(point.frequencyHz, minFrequency, maxFrequency)} r="2.2" />
+                              cy={frequencyToY(point.frequencyHz, minFrequency, maxFrequency)} r="2.2"
+                              style={{ fill: colors[index] }} />
                           ))}
                           {layers.trackIds && first && (
                             <text className="track-id-label"
@@ -1396,18 +1657,12 @@ function App() {
                         </g>
                       )
                     })}
-                    {layers.observationPoints && !activeView.isStatic && activeView.frames.flatMap((frame) => frame.observations
-                      .filter((observation) => !observation.trackId)
-                      .map((observation, index) => (
-                        <circle key={`${frame.timeSeconds}-${index}`} className="observation-point"
-                          cx={PLOT_LEFT + ((frame.timeSeconds - timeStart) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)}
-                          cy={frequencyToY(observation.frequencyHz, minFrequency, maxFrequency)} r="2.5" />
-                      )))}
                     {layers.frozenMaterials && frozenView && frozenAt !== null && frozenView.frames.flatMap((frame) =>
                       frame.observations.map((observation, index) => (
                         <circle key={`frozen-${frame.timeSeconds}-${index}`} className="frozen-observation"
                           cx={PLOT_LEFT + ((frozenAt - timeStart) / timeDuration) * (PLOT_RIGHT - PLOT_LEFT)}
-                          cy={frequencyToY(observation.frequencyHz, minFrequency, maxFrequency)} r="4" />
+                          cy={frequencyToY(observation.frequencyHz, minFrequency, maxFrequency)} r="4"
+                          style={observation.exposureRank === null ? undefined : { fill: exposureColor(observation.exposureRank, frame.observations.length) }} />
                       )))}
                     {selectedGeometry && (
                       <g
@@ -1428,8 +1683,8 @@ function App() {
                       </g>
                     )}
                     <line className="canvas-playhead" pointerEvents="none"
-                      x1={PLOT_LEFT + playhead * (PLOT_RIGHT - PLOT_LEFT)}
-                      x2={PLOT_LEFT + playhead * (PLOT_RIGHT - PLOT_LEFT)} y1={PLOT_TOP} y2={PLOT_BOTTOM} />
+                      x1={PLOT_LEFT + playheadFraction * (PLOT_RIGHT - PLOT_LEFT)}
+                      x2={PLOT_LEFT + playheadFraction * (PLOT_RIGHT - PLOT_LEFT)} y1={PLOT_TOP} y2={PLOT_BOTTOM} />
                   </g>
                   {hoveredTrack && layers.pitchLabels && (
                     <g className="hover-label" pointerEvents="none">
@@ -1470,12 +1725,10 @@ function App() {
           <Timeline
             markers={markers}
             playhead={playhead}
-            playheadPosition={playheadPosition}
             selection={displayedSelection}
-            timeStart={timeStart}
-            timeEnd={timeEnd}
-            hasMaterial={Boolean(activeMaterial)}
-            onSeek={setPlayhead}
+            viewport={displayedViewport}
+            extent={extent}
+            onSeek={seekToPosition}
           />
         </main>
 
@@ -1494,6 +1747,22 @@ function App() {
                   </div>
                   <span className="eyebrow">SELECTED MATERIAL</span>
                   <h3>{activeMaterial.name}</h3>
+                  <div className="inspector-divider" />
+                  <div className="metadata-section">
+                    <span className="eyebrow">HARMONIC EXPOSURE</span>
+                    <div className="exposure-controls">
+                      <span aria-live="polite" title="Maximum simultaneous eligible partials in any frame">Visible: {activeView ? visibleHarmonics : 0} / {activeView?.exposureMax ?? 0}</span>
+                      <div>
+                        <button type="button" className="small-icon-button" aria-label="Hide one harmonic"
+                          disabled={!activeView || visibleHarmonics <= 1} onClick={() => changeExposure(-1)}>−</button>
+                        <button type="button" className="small-icon-button" aria-label="Show one harmonic"
+                          disabled={!activeView || visibleHarmonics >= activeView.exposureMax} onClick={() => changeExposure(1)}>+</button>
+                      </div>
+                      {activeView && !activeView.isStatic && activeView.exposureMax === 0 && (
+                        <p className="empty-note">No tracked trajectories available.</p>
+                      )}
+                    </div>
+                  </div>
                   {regionSelection && (
                     <>
                       <div className="inspector-divider" />
@@ -1508,13 +1777,13 @@ function App() {
                         <MetadataRow label="Tracks Intersecting" value="Not available" />
                         <MetadataRow label="Observations Intersecting" value="Not available" />
                         <div className="available-operations">
-                          <span className="eyebrow">AVAILABLE OPERATIONS</span>
+                          <span className="eyebrow">SELECTION OPERATIONS</span>
                           {inspectorRegionOperations.map((id) => {
                             const operation = operationDescriptors[id]
                             return (
                               <button key={id} className="inspector-operation-button"
                                 disabled={busy || !operation.available}
-                                onClick={() => runOperation(id)}>
+                                onClick={() => runOperation(id, 'region')}>
                                 {operation.label}<span aria-hidden="true">›</span>
                               </button>
                             )
@@ -1523,12 +1792,12 @@ function App() {
                       </div>
                     </>
                   )}
-                  {!regionSelection && activeView?.isStatic && (
+                  {activeView && (
                     <div className="available-operations">
-                      <span className="eyebrow">AVAILABLE OPERATIONS</span>
+                      <span className="eyebrow">MATERIAL OPERATIONS</span>
                       {inspectorRegionOperations.map((id) => (
                         <button key={id} className="inspector-operation-button" disabled={busy}
-                          onClick={() => runOperation(id)}>
+                          onClick={() => runOperation(id, 'material')}>
                           {operationDescriptors[id].label}<span aria-hidden="true">›</span>
                         </button>
                       ))}
@@ -1591,7 +1860,8 @@ function App() {
                 {group.map((id) => {
                   const operation = operationDescriptors[id]
                   const disabled = busy || (!activeMaterial && id !== 'properties') || !operation.available ||
-                    (operation.requiresSelection && !contextMenu.withRegion)
+                    (operation.requiresSelection && !contextMenu.withRegion) ||
+                    (!activeView && inspectorRegionOperations.includes(id))
                   return (
                     <button key={id} className="operation-menu-item" role="menuitem"
                       disabled={disabled}
@@ -1619,7 +1889,7 @@ function App() {
             aria-labelledby="transform-dialog-title">
             <header className="transform-dialog-header">
               <div>
-                <span className="eyebrow">REGION OPERATION</span>
+                <span className="eyebrow">{transformScope === 'region' ? 'REGION OPERATION' : 'MATERIAL OPERATION'}</span>
                 <h2 id="transform-dialog-title">{operationDescriptors[transformDialog].label}</h2>
               </div>
               <button className="small-icon-button" aria-label="Close dialog"
@@ -1646,8 +1916,15 @@ function App() {
                     <input type="number" step="any" value={frequencyAmount}
                       onChange={(event) => setFrequencyAmount(event.target.value)} />
                   </label>
-                  {frequencyMode === 'exponential' && (
-                    <p className="transform-help">Exponential pivot is {exponentialPivotHz} Hz (A4).</p>
+                  {frequencyMode !== 'additive' && (
+                    <label className="transform-field">
+                      <span>Pivot (Hz)</span>
+                      <input type="number" min="0" step="any"
+                        value={frequencyMode === 'multiplicative' ? multiplicativePivotHz : exponentialPivotHz}
+                        onChange={(event) => frequencyMode === 'multiplicative'
+                          ? setMultiplicativePivotHz(event.target.value)
+                          : setExponentialPivotHz(event.target.value)} />
+                    </label>
                   )}
                 </>
               )}
@@ -1735,23 +2012,24 @@ function MetadataRow({ label, value }: { label: string; value: string }) {
 function Timeline({
   markers,
   playhead,
-  playheadPosition,
   selection,
-  timeStart,
-  timeEnd,
-  hasMaterial,
+  viewport,
+  extent,
   onSeek,
 }: {
   markers: Marker[]
   playhead: number
-  playheadPosition: string
   selection: RegionSelection | null
-  timeStart: number
-  timeEnd: number
-  hasMaterial: boolean
+  viewport: Viewport
+  extent: Viewport | null
   onSeek: (position: number) => void
 }) {
-  const duration = Math.max(timeEnd - timeStart, 0.001)
+  const { timeStartSeconds: timeStart, timeEndSeconds: timeEnd } = viewport
+  const duration = timeEnd - timeStart
+  const hasMaterial = Boolean(extent)
+  const playheadPosition = timePosition(playhead, viewport)
+  const selectionStart = selection ? Math.max(timeStart, selection.timeStartSeconds) : 0
+  const selectionEnd = selection ? Math.min(timeEnd, selection.timeEndSeconds) : 0
   function seek(event: ReactPointerEvent<HTMLDivElement>) {
     const bounds = event.currentTarget.getBoundingClientRect()
     const x = event.clientX - bounds.left
@@ -1763,32 +2041,35 @@ function Timeline({
     <section className="timeline-section" aria-label="Timeline">
       <div className="timeline-heading">
         <div className="timeline-title"><span className="eyebrow">ARRANGEMENT</span><span>Timeline</span></div>
-        <div className="timeline-readout">{hasMaterial ? `${(timeStart + playhead * duration).toFixed(2)} ` : '-- '}
-          <span>{hasMaterial ? `/ ${duration.toFixed(2)} s` : '/ --'}</span>
+        <div className="timeline-readout">{hasMaterial ? `${playhead.toFixed(2)} ` : '-- '}
+          <span>{extent ? `/ ${(extent.timeEndSeconds - extent.timeStartSeconds).toFixed(2)} s` : '/ --'}</span>
         </div>
       </div>
       <div className="timeline-ruler" onPointerDown={seek} role="slider" aria-label="Playhead position"
-        aria-valuemin={timeStart} aria-valuemax={timeEnd} aria-valuenow={timeStart + playhead * duration} tabIndex={0}>
-        {selection && (
+        aria-valuemin={extent?.timeStartSeconds ?? 0} aria-valuemax={extent?.timeEndSeconds ?? 1}
+        aria-valuenow={hasMaterial ? playhead : 0} tabIndex={0}>
+        {selection && selectionStart < selectionEnd && (
           <span className="timeline-region-selection"
             style={{
-              left: `calc(8.5% + ${((selection.timeStartSeconds - timeStart) / duration) * 89.5}%)`,
-              width: `${((selection.timeEndSeconds - selection.timeStartSeconds) / duration) * 89.5}%`,
+              left: `calc(8.5% + ${timePosition(selectionStart, viewport) * 89.5}%)`,
+              width: `${((selectionEnd - selectionStart) / duration) * 89.5}%`,
             }} aria-hidden="true" />
         )}
         <div className="timeline-track" />
         {[0, 0.25, 0.5, 0.75, 1].map((position) => (
           <span className="timeline-tick" key={position} style={{ left: `calc(8.5% + ${position * 89.5}%)` }}>
-            <span>{hasMaterial ? `${(timeStart + position * duration).toFixed(position === 0 || position === 1 ? 0 : 1)}s` : '--'}</span>
+            <span>{hasMaterial ? `${formatAxisTime(timeStart + position * duration, duration)}s` : '--'}</span>
           </span>
         ))}
-        {markers.map((marker) => (
-          <span className="timeline-marker" key={marker.id} style={{ left: `calc(8.5% + ${marker.position * 89.5}%)` }}
-            title={`Marker ${marker.label} · ${(timeStart + marker.position * duration).toFixed(2)} s`}>
+        {markers.filter((marker) => marker.timeSeconds >= timeStart && marker.timeSeconds <= timeEnd).map((marker) => (
+          <span className="timeline-marker" key={marker.id} style={{ left: `calc(8.5% + ${timePosition(marker.timeSeconds, viewport) * 89.5}%)` }}
+            title={`Marker ${marker.label} · ${marker.timeSeconds.toFixed(2)} s`}>
             <span className="marker-stem" /><span className="marker-label">{marker.label}</span>
           </span>
         ))}
-        <span className="timeline-playhead" style={{ left: playheadPosition }} aria-hidden="true"><span /></span>
+        {hasMaterial && playheadPosition >= 0 && playheadPosition <= 1 && (
+          <span className="timeline-playhead" style={{ left: `calc(8.5% + ${playheadPosition * 89.5}%)` }} aria-hidden="true"><span /></span>
+        )}
       </div>
       <div className="timeline-footer">
         <span><span className="playhead-legend" />Playhead</span>

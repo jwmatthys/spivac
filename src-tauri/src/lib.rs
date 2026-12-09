@@ -1,4 +1,5 @@
 pub mod domain;
+pub mod exposure;
 pub mod evaluation;
 pub mod graph;
 pub mod rendering;

@@ -33,7 +33,7 @@ track correspondence in a reusable `RegionMatch`.
 | `session` | Format 1.0 manifest validation, atomic ZIP save/load, immutable in-memory archive snapshots, duplicate JSON-key rejection, lazy chunk SHA-256 verification, multi-chunk round trips, persisted correspondence sets and region matches, linked-source status and identity-checked relinking. URI handling currently supports a conservative subset of format-valid links. |
 | `analysis` | On-demand verified JSONL chunks; frame, observation and track lookup; track and track-set selections; observation-backed track freezes; explicit full-analysis integrity verification. |
 | `analysis_engine` | Mono/stereo WAV loading and normalization, reusable `rustfft` plans, periodic-Hann windowing, deterministic raw-spectrum frame generation, configurable frame-local peak detection, Hungarian tracking and conversion to persisted analysis objects. |
-| `ui` | Tauri desktop can analyze a WAV into a temporary unsaved workspace, save it as a `.spivac` session, open existing sessions, and expose their evaluated materials to the frontend. Extracted frames persist as zero-duration graph-backed materials and support the existing transforms. Offline additive audition plays materials and transient freezes through Web Audio. Imported audio remains linked to its original file. |
+| `ui` | Tauri desktop can analyze a WAV into a temporary unsaved workspace, save it as a `.spivac` session, open existing sessions, and expose their evaluated materials to the frontend. Whole-material and region transforms support temporal and static materials, including editable frequency pivots. Extracted frames persist as zero-duration graph-backed materials. Offline additive audition plays materials and transient freezes through Web Audio. Non-persistent Harmonic Exposure ranks tracked partials independently per frame and defaults to at most 16 simultaneously; untracked temporal observations are excluded. Static frames retain observation ranking. Imported audio remains linked to its original file. |
 | `graph` | DAG, topological order, node and selection-reference validation, cycle detection, parameter validation, two-analysis correspondence nodes and three-input region-match nodes. |
 | `workspace` | Atomic workspace transactions, undo/redo and immutable-object checks. Branch checkout is represented by a validated workspace transition. |
 | `evaluation` | Source, freeze, gain, filter, scale quantize, harmonic stretch, region extraction/materialization, track correspondence, region matching, transpose, set-frequency and set-amplitude evaluation; frequency-range and amplitude-threshold filters; scoped temporal frames; captured and live selections; shareable disposable result cache. |
@@ -178,6 +178,12 @@ with its index, offset, timestamp, FFT/hop sizes and sample rate. The reusable
 engine retains its rustfft planner and work buffer. Frame generation does not
 perform peak extraction or tracking; see Milestone 2 for the independent
 peak-detection step.
+
+The desktop Open Audio workflow uses a 4096-sample FFT and 512-sample hop.
+For shorter files, it uses the largest power-of-two FFT that fits the audio,
+with the hop capped at the FFT size. Existing saved analyses are unchanged.
+Future work: add an options window where users can choose the FFT size for
+new analyses.
 
 `cargo test --manifest-path src-tauri/Cargo.toml --no-default-features`
 passed: **146 passed, 3 ignored, 0 failed**. This includes 10 WAV/frame
@@ -361,15 +367,17 @@ Clippy passed with `-D warnings`.
 ## Phase 3 — Milestone 7: Frequency transformations
 
 **Status: implemented and verified on Linux.** `FrequencyTransform` applies
-additive, multiplicative, exponential, or invert formulas to observation
+additive, multiplicative (with or without a pivot), exponential, or invert formulas to observation
 frequencies, optionally limited by an existing selection. All other
 observation data, selection membership, and provenance remain unchanged.
-Parameters must be finite; ratios, pivots, and exponential exponents must be
-strictly positive. Non-finite or non-positive results are rejected. The
-exponential calculation uses logarithms to avoid overflow in its intermediate
-frequency-to-pivot ratio, while preserving exact identity at exponent `1`.
+Parameters must be finite; ratios, inversion pivots, and exponential
+exponents must be strictly positive. Multiplicative and exponential pivots may
+be zero. At zero, exponential uses the legacy frequency power formula; at a
+positive pivot it uses logarithms to avoid overflow in the intermediate
+frequency-to-pivot ratio. Exponent `1` preserves exact identity.
+Non-finite or non-positive results are rejected.
 
-Integration tests cover all four modes, positive and negative additive shifts,
+Integration tests cover all modes, positive and negative additive shifts,
 multiplicative octave changes and compression, exponential identity,
 compression and expansion, an extreme frequency-to-pivot ratio, inversion
 twice, invalid parameters and outputs, preservation of non-frequency fields,

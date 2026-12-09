@@ -51,9 +51,12 @@ selection:
 
 - **Additive:** `f' = f + delta_hz`; the delta may be positive or negative.
 - **Multiplicative:** `f' = f * ratio`; the ratio must be positive and finite.
-- **Exponential:** `f' = pivot_hz * (f / pivot_hz)^exponent`; the positive,
-  finite pivot remains fixed. An exponent of `1` is identity; values between
-  `0` and `1` compress around the pivot, and values above `1` expand.
+- **Multiplicative around a pivot:** `f' = pivot_hz + (f - pivot_hz) * ratio`;
+  the ratio must be positive and finite, and the pivot finite and non-negative.
+- **Exponential:** for a positive pivot, `f' = pivot_hz * (f / pivot_hz)^exponent`;
+  the finite pivot remains fixed. At a zero pivot, use the SPIVAC 2018 power
+  formula `f' = f^exponent`. The exponent must be positive and finite; `1` is
+  identity.
 - **Invert:** `f' = pivot_hz^2 / f`; the positive, finite pivot remains fixed.
 
 Non-finite or non-positive resulting frequencies are rejected. The operation
@@ -141,16 +144,17 @@ detect or classify harmonics.
 
 ### Desktop UI Integration
 
-The region-operation UI uses these existing evaluator operations; it does not
-reimplement their frequency math. A selected time/frequency rectangle is
+The desktop UI can apply these evaluator operations to every observation of
+any selected material. Alternatively, a selected time/frequency rectangle is
 represented by an `ExtractRegion` graph input, followed by the chosen
-transformation. The evaluated graph result is persisted as a derived material
-and exposed in the Material Browser.
+transformation. Either result is persisted as a derived material and exposed
+in the Material Browser; exposure settings do not limit the transformation.
 
 The current dialogs expose Additive, Multiplicative, and Exponential Frequency
 Transform; Major, Natural Minor, Chromatic 12-TET, Pentatonic Major, and
-Pentatonic Minor scale quantization; and Harmonic Stretch. Exponential mode
-uses a fixed 440 Hz pivot. Quantize To Scale maps the selected C-B root at
+Pentatonic Minor scale quantization; and Harmonic Stretch. Multiplicative and
+Exponential modes expose an editable pivot, both defaulting to 0 Hz.
+Quantize To Scale maps the selected C-B root at
 octave 4 to frequency and currently supplies a fixed 100-cent tolerance. The
 backend also supports Chromatic 24-TET, but that option is not currently
 exposed by the dialog.
@@ -159,17 +163,30 @@ Freeze audition evaluates the frame nearest the playhead through the existing
 Freeze evaluator, renders its observations and shows a transient canvas overlay.
 It does not persist the Freeze node. Extract Frame separately
 persists a marked Freeze node as a zero-duration material, retaining its input,
-resolved frame time and name without duplicating observations. Static materials
-can use the same frequency, scale and harmonic transforms without a region.
+resolved frame time and name without duplicating observations. While Freeze is active,
+Left and Right audition adjacent distinct frames, including after the sound
+ends. Static materials can use the same frequency, scale and harmonic
+transforms without a region.
 
 Material audition passes evaluator output to one offline additive renderer.
 At 48 kHz it interpolates tracked frequencies and amplitudes between temporal
-frames, fades unmatched observations between frames, and renders static or
+frames, applies 20 ms fades to entering and leaving voices, and renders static or
 single-frame material for two seconds. Frequencies at or above Nyquist are
 omitted. A 20 ms attack/release and peak normalization to 0.8 prevent boundary
 clicks and clipping; silence remains silent. The mono PCM buffer is played by
 the desktop WebView's Web Audio device, independently of the evaluator and
-renderer. It is an approximation, not reconstruction of the source recording.
+renderer. Replacing audio crossfades over 20 ms; exposure changes preserve the
+current temporal playback position. It is an approximation, not reconstruction
+of the source recording.
+
+Harmonic Exposure is a view and audition preference, not a graph operation.
+It ranks tracked partials independently in each frame by amplitude, then lower
+frequency, with stable identities breaking remaining ties. The exposure count
+limits simultaneous partials, not distinct tracks across the material.
+Untracked temporal observations are excluded. Static materials retain
+observation ranking by the same criteria. The same per-frame selection filters
+the canvas, audition, and Freeze without changing the evaluated material or
+its persisted data.
 
 ---
 

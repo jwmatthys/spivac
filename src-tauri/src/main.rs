@@ -27,6 +27,7 @@ fn main() {
             ui::open_session,
             ui::reload_session,
             ui::save_session_as,
+            ui::delete_material,
             ui::get_material_view,
             ui::render_material,
             ui::extract_region,

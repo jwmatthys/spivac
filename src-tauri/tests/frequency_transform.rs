@@ -240,6 +240,16 @@ fn all_frequency_transform_modes_evaluate_after_save_and_load() {
         FrequencyTransformMode::Multiplicative { ratio: 0.5 },
         None,
     );
+    let pivoted_multiplication = add_transform(
+        &mut session,
+        "node_multiply_pivot",
+        source_node.clone(),
+        FrequencyTransformMode::MultiplicativeAroundPivot {
+            ratio: 0.5,
+            pivot_hz: 440.0,
+        },
+        None,
+    );
     let exponential_identity = add_transform(
         &mut session,
         "node_exponential_identity",
@@ -247,6 +257,16 @@ fn all_frequency_transform_modes_evaluate_after_save_and_load() {
         FrequencyTransformMode::Exponential {
             exponent: 1.0,
             pivot_hz: 440.0,
+        },
+        None,
+    );
+    let zero_pivot_exponential = add_transform(
+        &mut session,
+        "node_exponential_zero_pivot",
+        source_node.clone(),
+        FrequencyTransformMode::Exponential {
+            exponent: 2.0,
+            pivot_hz: 0.0,
         },
         None,
     );
@@ -308,7 +328,12 @@ fn all_frequency_transform_modes_evaluate_after_save_and_load() {
         (additive_negative, vec![120.0, 340.0, 780.0, 1_660.0]),
         (multiplicative_octave, vec![440.0, 880.0, 1_760.0, 3_520.0]),
         (multiplicative_compression, vec![110.0, 220.0, 440.0, 880.0]),
+        (pivoted_multiplication, vec![330.0, 440.0, 660.0, 1_100.0]),
         (exponential_identity, vec![220.0, 440.0, 880.0, 1_760.0]),
+        (
+            zero_pivot_exponential,
+            vec![48_400.0, 193_600.0, 774_400.0, 3_097_600.0],
+        ),
         (
             exponential_compression,
             [220.0_f64, 440.0, 880.0, 1_760.0]
@@ -443,11 +468,23 @@ fn frequency_transform_chains_with_track_selection_filtering_and_freezing() {
 
 #[test]
 fn invalid_parameters_and_invalid_results_are_rejected() {
+    assert!(serde_json::from_str::<FrequencyTransformMode>(
+        r#"{"mode":"multiplicative_around_pivot","ratio":2.0}"#
+    )
+    .is_err());
     for mode in [
         FrequencyTransformMode::Additive { delta_hz: f64::NAN },
         FrequencyTransformMode::Multiplicative { ratio: 0.0 },
         FrequencyTransformMode::Multiplicative {
             ratio: f64::INFINITY,
+        },
+        FrequencyTransformMode::MultiplicativeAroundPivot {
+            ratio: 1.0,
+            pivot_hz: -1.0,
+        },
+        FrequencyTransformMode::MultiplicativeAroundPivot {
+            ratio: 0.0,
+            pivot_hz: 440.0,
         },
         FrequencyTransformMode::Exponential {
             exponent: 0.0,
@@ -463,7 +500,7 @@ fn invalid_parameters_and_invalid_results_are_rejected() {
         },
         FrequencyTransformMode::Exponential {
             exponent: 1.0,
-            pivot_hz: 0.0,
+            pivot_hz: -1.0,
         },
         FrequencyTransformMode::Invert {
             pivot_hz: f64::INFINITY,
@@ -492,8 +529,18 @@ fn invalid_parameters_and_invalid_results_are_rejected() {
     let non_finite_result = add_transform(
         &mut session,
         "node_non_finite_result",
-        source_node,
+        source_node.clone(),
         FrequencyTransformMode::Multiplicative { ratio: 1e308 },
+        None,
+    );
+    let negative_pivoted_result = add_transform(
+        &mut session,
+        "node_negative_pivoted_result",
+        source_node,
+        FrequencyTransformMode::MultiplicativeAroundPivot {
+            ratio: 3.0,
+            pivot_hz: 440.0,
+        },
         None,
     );
     let directory = tempfile::tempdir().expect("temporary directory");
@@ -502,4 +549,5 @@ fn invalid_parameters_and_invalid_results_are_rejected() {
     let mut evaluator = evaluator(&loaded);
     assert!(evaluator.evaluate(&zero_result).is_err());
     assert!(evaluator.evaluate(&non_finite_result).is_err());
+    assert!(evaluator.evaluate(&negative_pivoted_result).is_err());
 }

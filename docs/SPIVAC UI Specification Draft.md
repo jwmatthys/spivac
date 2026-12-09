@@ -179,6 +179,18 @@ The session desktop bridge exposes the following commands:
 
 The timeline and spectral canvas must share the same horizontal coordinate system.
 
+The time viewport initially spans the selected material. Wheel or trackpad
+scroll zooms around the cursor; `+` and `-` zoom around the last canvas pointer
+position, or the viewport center when the pointer is outside the canvas.
+The visible range is limited to the material extent and a minimum of 50 ms
+(or the full extent if shorter). Static and single-time materials retain their
+one-second display-only window. Frequency bounds do not change. Viewports are
+not persisted and reset when a different material is selected.
+
+Playhead, markers, and selection bounds stay in material time when zooming.
+The canvas and timeline project them through the same viewport and clip
+off-screen content; zoom does not edit the material or selection.
+
 The playhead is represented as a single vertical line extending through:
 
 - the spectral canvas
@@ -284,6 +296,29 @@ Reference Materials:
 ```
 
 Reference materials serve as context only.
+
+### Harmonic Exposure
+
+The Inspector provides `Visible: N / total` with decrement and increment
+controls. Arrow Down reduces the maximum number of visible partials at each
+frame; Arrow Up increases it. The total is the maximum simultaneous eligible
+partials in any frame, not the number of distinct tracks over the material.
+Temporal materials initially expose up to 16 per frame. Static frame materials
+still initially expose all observations. The minimum is one when any are
+available; a temporal material with no tracks shows `0 / 0` and cannot be
+auditioned.
+
+Tracked observations are ranked independently in each frame by descending
+amplitude, ascending frequency, then stable track identity. A track can enter
+or leave the exposed set as its rank changes; hidden gaps are not connected
+on the canvas. Untracked temporal observations are excluded. Static frame
+observations retain amplitude-descending, frequency-ascending ranking. These
+tracks are spectral evidence, not inferred harmonic numbers.
+
+The same frame-local ranking filters the active canvas, normal audition, and
+transient Freeze of a temporal source. Reference overlays remain unchanged. Changing exposure while
+auditioning re-renders and crossfades at the current playback position. Exposure is view state:
+it does not alter a material, graph, selection, extraction, or saved workspace.
 
 ---
 
@@ -414,12 +449,16 @@ F
 Evaluate the frame nearest the playhead, display its observations as a
 temporary overlay, and audition its sustained spectrum. For a static material,
 audition that material directly. Freeze does not add a material.
+While Freeze is active, Left and Right audition adjacent distinct frame times.
+Freeze remains active after the sound ends until stopped or normal playback starts.
 
 All material types use the same evaluator and offline additive renderer.
-Static frames sound for two seconds with a 20 ms attack and release. Temporal
+Static frames sound for two seconds with a 20 ms attack and release. Entering
+and leaving voices and replaced or stopped audio also use 20 ms fades. Temporal
 materials use their evaluated frame timestamps; playback at the exact end
-reports that no audio remains. The playhead indicates the start position and
-does not follow playback in this phase. Audio output uses the desktop WebView's
+reports that no audio remains. The playhead follows temporal playback and
+seeking restarts audition at the new position. Freeze and static auditions
+keep the playhead at the selected frame. Audio output uses the desktop WebView's
 Web Audio device; rendering, output failures, and interrupted output are
 reported in the workspace.
 
@@ -513,13 +552,18 @@ Mark Frame
 Freeze
 Extract Frame
 ──────────────────────
+Frequency Transform
+Quantize To Scale
+Harmonic Stretch
+──────────────────────
 Properties
 ```
 
 The context menu and Inspector expose the same region transformation actions.
-The Inspector also offers these transforms for an entire static frame without
-a region selection. Extract Frame requires a temporal source. `Properties`
-shows the Inspector. `Freeze` displays and auditions a transient frame.
+The Inspector also offers these transforms for any entire material, including
+when a region is selected. Extract Frame requires a temporal source.
+`Properties` shows the Inspector. `Freeze` displays and auditions a transient
+frame.
 
 ---
 
@@ -552,14 +596,16 @@ Transformations operate on the currently selected material.
 
 Graph structures remain hidden.
 
-### Region Transform Dialogs
+### Material and Region Transform Dialogs
 
-Selecting a region transformation from either the context menu or Inspector
-opens a compact dialog. Apply evaluates and persists a new derived material
-through the existing backend evaluator; it does not implement transformation
-math in the frontend.
+The Inspector offers whole-material transformations for any material, and
+separate region transformations when a region is selected. The context menu
+targets the selection if present, or the whole material otherwise. Dialogs
+identify their scope. Apply evaluates and persists a new derived material
+through the backend evaluator. Whole-material operations include all frames
+and observations regardless of exposure.
 
-- **Frequency Transform:** Additive, Multiplicative, or Exponential mode and an amount. Exponential mode uses a fixed 440 Hz (A4) pivot.
+- **Frequency Transform:** Additive, Multiplicative, or Exponential mode and an amount. Multiplicative and Exponential modes provide editable pivots, both defaulting to 0 Hz. Exponential uses the legacy power formula at zero.
 - **Quantize To Scale:** Major, Natural Minor, Chromatic 12-TET, Pentatonic Major, or Pentatonic Minor; root note C through B. The root note is converted to its equal-tempered frequency at octave 4, and the backend uses a fixed 100-cent tolerance.
 - **Harmonic Stretch:** positive fundamental frequency and positive stretch ratio.
 

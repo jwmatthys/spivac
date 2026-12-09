@@ -22,6 +22,31 @@ struct Oscillator {
     frequency_end: f64,
     amplitude_start: f64,
     amplitude_end: f64,
+    fade_start: f64,
+    fade_end: f64,
+}
+
+struct TrackRun {
+    first_frame: usize,
+    last_frame: usize,
+}
+
+fn track_runs(view: &ComputedView) -> BTreeMap<TrackKey, Vec<TrackRun>> {
+    let mut tracks: BTreeMap<TrackKey, Vec<TrackRun>> = BTreeMap::new();
+    for (index, frame) in view.frames.iter().enumerate() {
+        for key in frame.observations.iter().filter_map(track_key) {
+            let runs = tracks.entry(key).or_default();
+            if let Some(run) = runs.last_mut().filter(|run| run.last_frame + 1 == index) {
+                run.last_frame = index;
+            } else {
+                runs.push(TrackRun {
+                    first_frame: index,
+                    last_frame: index,
+                });
+            }
+        }
+    }
+    tracks
 }
 
 fn track_key(observation: &ComputedObservation) -> Option<TrackKey> {
@@ -68,6 +93,9 @@ fn oscillator(
     left: Option<&ComputedObservation>,
     right: Option<&ComputedObservation>,
     phases: &BTreeMap<TrackKey, f64>,
+    runs: &BTreeMap<TrackKey, Vec<TrackRun>>,
+    frames: &[ComputedFrame],
+    frame_index: usize,
 ) -> Oscillator {
     let reference = left.or(right).expect("an oscillator has an observation");
     let key = track_key(reference);
@@ -75,6 +103,21 @@ fn oscillator(
         .as_ref()
         .and_then(|id| phases.get(id).copied())
         .unwrap_or(reference.observation.phase_radians.unwrap_or(0.0));
+    let (fade_start, fade_end) =
+        if let Some(track_runs) = key.as_ref().and_then(|key| runs.get(key)) {
+            let observation_index = frame_index + usize::from(left.is_none());
+            let run_index = track_runs.partition_point(|run| run.last_frame < observation_index);
+            let run = &track_runs[run_index];
+            (
+                frames[run.first_frame.saturating_sub(1)].timestamp_seconds,
+                frames[(run.last_frame + 1).min(frames.len() - 1)].timestamp_seconds,
+            )
+        } else {
+            (
+                frames[frame_index].timestamp_seconds,
+                frames[frame_index + 1].timestamp_seconds,
+            )
+        };
     Oscillator {
         key,
         phase,
@@ -82,6 +125,8 @@ fn oscillator(
         frequency_end: right.unwrap_or(reference).observation.frequency_hz,
         amplitude_start: left.map_or(0.0, |item| item.observation.amplitude),
         amplitude_end: right.map_or(0.0, |item| item.observation.amplitude),
+        fade_start,
+        fade_end,
     }
 }
 
@@ -89,6 +134,9 @@ fn segment_oscillators(
     left: &ComputedFrame,
     right: &ComputedFrame,
     phases: &BTreeMap<TrackKey, f64>,
+    runs: &BTreeMap<TrackKey, Vec<TrackRun>>,
+    frames: &[ComputedFrame],
+    frame_index: usize,
 ) -> Vec<Oscillator> {
     let mut next: BTreeMap<_, _> = right
         .observations
@@ -98,17 +146,38 @@ fn segment_oscillators(
     let mut oscillators = Vec::new();
     for item in &left.observations {
         let matched = track_key(item).and_then(|key| next.remove(&key));
-        oscillators.push(oscillator(Some(item), matched, phases));
+        oscillators.push(oscillator(
+            Some(item),
+            matched,
+            phases,
+            runs,
+            frames,
+            frame_index,
+        ));
     }
     for item in next.into_values() {
-        oscillators.push(oscillator(None, Some(item), phases));
+        oscillators.push(oscillator(
+            None,
+            Some(item),
+            phases,
+            runs,
+            frames,
+            frame_index,
+        ));
     }
     for item in right
         .observations
         .iter()
         .filter(|item| track_key(item).is_none())
     {
-        oscillators.push(oscillator(None, Some(item), phases));
+        oscillators.push(oscillator(
+            None,
+            Some(item),
+            phases,
+            runs,
+            frames,
+            frame_index,
+        ));
     }
     oscillators
 }
@@ -176,7 +245,8 @@ pub fn render_material(view: &ComputedView, start_seconds: f64) -> Result<PcmBuf
         }
     } else {
         let mut phases = BTreeMap::new();
-        for pair in view.frames.windows(2) {
+        let runs = track_runs(view);
+        for (frame_index, pair) in view.frames.windows(2).enumerate() {
             let segment_duration = pair[1].timestamp_seconds - pair[0].timestamp_seconds;
             if segment_duration == 0.0 {
                 continue;
@@ -191,7 +261,14 @@ pub fn render_material(view: &ComputedView, start_seconds: f64) -> Result<PcmBuf
                 SAMPLE_RATE,
             )?
             .min(length);
-            let mut oscillators = segment_oscillators(&pair[0], &pair[1], &phases);
+            let mut oscillators = segment_oscillators(
+                &pair[0],
+                &pair[1],
+                &phases,
+                &runs,
+                &view.frames,
+                frame_index,
+            );
             for (index, sample) in samples.iter_mut().enumerate().take(end).skip(start) {
                 let time = first.timestamp_seconds + index as f64 / f64::from(SAMPLE_RATE);
                 let fraction =
@@ -201,8 +278,11 @@ pub fn render_material(view: &ComputedView, start_seconds: f64) -> Result<PcmBuf
                         + fraction * (oscillator.frequency_end - oscillator.frequency_start);
                     let amplitude = oscillator.amplitude_start
                         + fraction * (oscillator.amplitude_end - oscillator.amplitude_start);
+                    let attack =
+                        ((time - oscillator.fade_start) / ENVELOPE_SECONDS).clamp(0.0, 1.0);
+                    let release = ((oscillator.fade_end - time) / ENVELOPE_SECONDS).clamp(0.0, 1.0);
                     if frequency < f64::from(SAMPLE_RATE) / 2.0 {
-                        *sample += amplitude * oscillator.phase.sin();
+                        *sample += amplitude * attack.min(release) * oscillator.phase.sin();
                     }
                     oscillator.phase = (oscillator.phase
                         + std::f64::consts::TAU * frequency.rem_euclid(f64::from(SAMPLE_RATE))
