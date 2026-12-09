@@ -360,6 +360,11 @@ button:focus-visible,
   letter-spacing: -0.01em;
 }
 
+.browser-heading h1 {
+  margin: 0;
+  text-transform: uppercase;
+}
+
 .eyebrow {
   color: #76828a;
   font-size: 8px;

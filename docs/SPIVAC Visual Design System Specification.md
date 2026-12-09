@@ -88,11 +88,20 @@ Visual comparison only.
 
 ## Material Browser Rows
 
-Render every material as a peer in one compact list, without folders or
-type-based sections. Use the existing muted palette and restrained glyphs
-(`∿` Analysis, `◇` Region, `◈` Frame, `◆` Morph, `▣` Derived) for quick
-recognition. Keep material names primary; omit provenance and creation details
-from browser rows. Show that metadata in the Inspector.
+Render every persistent compositional material as a peer in one compact list,
+without folders, counts, or type-based sections. The Material Browser answers
+“What materials do I have?” Material type is metadata, not browser hierarchy.
+Use the existing muted palette and restrained glyphs (`∿` Analysis, `◇`
+Region, `◈` Frame, `◆` Morph, `▣` Derived) for quick recognition. Keep
+material names primary; omit provenance and creation details from browser
+rows. The Inspector answers “What is this material?” and “Where did it come
+from?” and displays its type, creation method, source, provenance, and
+available transformation history.
+
+The primary entry experience is audio-first: Open Audio, analyze, explore and
+transform materials, then save the workspace optionally. Open Workspace is a
+secondary action for returning to saved work; the chrome should not imply that
+users need to understand session files before beginning.
 
 ---
 

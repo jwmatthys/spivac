@@ -969,7 +969,7 @@ function App() {
       <div className="workbench" onClick={() => layersOpen && setLayersOpen(false)}>
         <aside className="material-browser">
           <div className="panel-heading browser-heading">
-            <div><span className="eyebrow">WORKSPACE</span><h1>Materials</h1></div>
+            <h1>Materials</h1>
           </div>
           <div className="browser-scroll">
             <div className="material-list">
@@ -1015,8 +1015,8 @@ function App() {
                   <p>No materials loaded.</p>
                   <span>
                     {desktopAppAvailable
-                      ? 'Open an audio file to begin, or open an existing session.'
-                      : 'Launch the SPIVAC desktop app to open local audio or session files.'}
+                      ? 'Open an audio file to begin composing with spectral materials.'
+                      : 'Open Audio in the SPIVAC desktop app to begin composing with spectral materials.'}
                   </span>
                 </div>
               )}
@@ -1262,6 +1262,7 @@ function App() {
                     <span className="eyebrow">MATERIAL DETAILS</span>
                     <MetadataRow label="Type" value={materialTypeLabel(activeMaterial.category)} />
                     <MetadataRow label="Creation Method" value={activeMaterial.creationMethod} />
+                    <MetadataRow label="Source Material" value={activeMaterial.sourceName} />
                     <MetadataRow label="Created From" value={materialCreatedFrom(activeMaterial)} />
                     <MetadataRow label="Duration" value={`${(activeView?.durationSeconds ?? activeMaterial.durationSeconds).toFixed(2)} s`} />
                     <MetadataRow label="Track Count" value={String(activeView?.trackCount ?? activeMaterial.trackCount)} />
@@ -1269,7 +1270,7 @@ function App() {
                   </div>
                   <div className="inspector-divider" />
                   <div className="metadata-section">
-                    <span className="eyebrow">PROVENANCE CHAIN</span>
+                    <span className="eyebrow">PROVENANCE &amp; TRANSFORM HISTORY</span>
                     {activeMaterial.provenance.length ? activeMaterial.provenance.map((step, index) => (
                       <div className="provenance-step" key={`${step}-${index}`}>{step}</div>
                     )) : <p className="empty-note">No provenance available.</p>}

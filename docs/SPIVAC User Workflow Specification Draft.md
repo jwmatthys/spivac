@@ -9,18 +9,19 @@
 
 SPIVAC is designed to help composers discover, manipulate, compare, and transform pitch material derived from spectral analyses.
 
-The primary workflow is:
+The audio-first primary workflow is:
 
 ```text
-Analyze
-→ Explore
-→ Mark
-→ Freeze
-→ Extract
+Open Audio
+→ Analyze
+→ Workspace Created
+→ Explore Material
 → Transform
-→ Compose
-→ Export
+→ Save Workspace (optional)
 ```
+
+After exploring and transforming, users may also mark, freeze, extract,
+compose, and export materials as those capabilities become available.
 
 ---
 
@@ -48,16 +49,34 @@ Example input:
 Bell.wav
 ```
 
-SPIVAC generates analyses and displays them in the Material Browser.
+SPIVAC analyzes the file and displays its material in the Material Browser.
 
 ```text
 MATERIALS
-Bell Analysis
+Bell.wav
 ```
 
-The browser keeps analyses, extracted regions, frames, morphs, and other
-derived materials together as peers. Their type and provenance are shown in
-the Inspector, not as browser groups or nested rows.
+The Material Browser answers:
+
+> What materials do I have?
+
+It presents analyses, extracted regions, frames, morphs, and other derived
+materials together as first-class compositional peers. Material type is
+metadata, not browser hierarchy; do not create category groups, folders, or
+nested rows.
+
+The Inspector answers:
+
+> What is this material?
+
+and
+
+> Where did it come from?
+
+It is the home for material type, creation method, source material, provenance,
+available track and observation counts, duration, and transformation history.
+Current backend provenance is a human-readable summary, not a fully
+structured lineage record.
 
 ---
 
@@ -68,8 +87,8 @@ The user selects a material from the Material Browser.
 Examples:
 
 ```text
-Bell Analysis
-Bell Attack Region
+Bell.wav
+Bell Attack
 Bell→Trombone Morph
 Quantized Morph
 ```
@@ -229,7 +248,7 @@ Example:
 
 ```text
 MATERIALS
-Bell Analysis
+Bell.wav
 Bell Attack
 ```
 
@@ -272,7 +291,7 @@ SPIVAC encourages iterative transformation.
 Example:
 
 ```text
-Bell Analysis
+Bell.wav
 → Extract Region
 → Frequency Transform
 → Quantize
@@ -472,7 +491,7 @@ Example:
 
 ```text
 MATERIALS
-Bell Analysis
+Bell.wav
 Bell Attack
 Bell→Trombone Morph
 Quantized Morph

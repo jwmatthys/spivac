@@ -55,14 +55,23 @@ When hidden, the spectral canvas expands to fill the available space.
 
 ## 3. Material Browser
 
-The Material Browser contains persistent compositional materials.
+The Material Browser presents one unified list of persistent compositional
+materials. Every material is a first-class compositional object regardless of
+how it was created.
+
+The Material Browser answers:
+
+> What materials do I have?
+
+Material type is metadata, not browser hierarchy. Never group materials by
+analysis, region, frame, morph, or transformation type.
 
 Every material is shown as a peer in one unified list. Do not group entries by
 analysis, region, frame, morph, or transformation type.
 
 ```text
 MATERIALS
-Bell Analysis
+Bell.wav
 Bell Attack
 Trombone Sustain
 Bell→Trombone Morph
@@ -111,6 +120,37 @@ The catalog provides type, creation method, source name, string provenance,
 duration, track count, and an optional observation count. Observation count
 may be absent until the selected material is evaluated. Provenance is a
 human-readable summary, not a fully structured lineage graph.
+
+The Inspector answers:
+
+> What is this material?
+
+and
+
+> Where did it come from?
+
+Show material type, creation method, source material, provenance, available
+track and observation counts, duration, and transformation history in the
+Inspector. The current backend provides provenance summaries rather than a
+fully structured or independently queryable transformation history.
+
+### Audio-First Entry
+
+The primary first-run workflow is:
+
+```text
+Open Audio
+→ Analyze
+→ Workspace Created
+→ Explore Material
+→ Transform
+→ Save Workspace (optional)
+```
+
+Users do not need to understand session files before beginning to compose.
+**Open Audio** is primary; **Open Workspace** remains the secondary action for
+resuming saved work. Saving the workspace is optional until the user wants to
+keep or share it.
 
 Opening an existing saved workspace means selecting a `.spivac` session file. Opening
 audio means selecting a WAV file for analysis in a new unsaved workspace.

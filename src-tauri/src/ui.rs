@@ -605,10 +605,9 @@ fn create_audio_workspace(
         extensions: Extensions::new(),
     };
     let mut analysis = persistable.analysis;
-    analysis.parameters.insert(
-        "display_name".into(),
-        serde_json::json!(format!("{session_name} Analysis")),
-    );
+    analysis
+        .parameters
+        .insert("display_name".into(), serde_json::json!(source.name.clone()));
 
     let source_node_id = NodeId::generate();
     let layer_id = LayerId::generate();
@@ -764,16 +763,7 @@ fn session_overview(
         })?;
         let (category, creation_method, provenance) =
             analysis_presentation(analysis, &sources, &analyses);
-        let name = analysis
-            .parameters
-            .get("display_name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| match category.as_str() {
-                "region" => format!("{} Region", source.name),
-                "morph" => format!("{} Morph", source.name),
-                _ => format!("{} Analysis", source.name),
-            });
+        let name = analysis_material_name(analysis, &category, &source.name);
         materials.push(MaterialSummary {
             id: format!("analysis:{}", analysis.id),
             name,
@@ -868,7 +858,7 @@ fn session_overview(
             });
         let parent_name = parent_node
             .map(|parent| material_name_for_node(session, parent, &analysis_names))
-            .unwrap_or_else(|| format!("{} Analysis", source.name));
+            .unwrap_or_else(|| source.name.clone());
         materials.push(MaterialSummary {
             id: format!("node:{}", node.id),
             name: format!("{parent_name} · {creation_method}"),
@@ -918,7 +908,7 @@ fn analysis_presentation(
                     .or_else(|| {
                         sources
                             .get(&source.source_id)
-                            .map(|audio| format!("{} Analysis", audio.name))
+                            .map(|audio| audio.name.clone())
                     })
             })
             .flatten()
@@ -963,6 +953,28 @@ fn analysis_presentation(
     )
 }
 
+fn analysis_material_name(analysis: &Analysis, category: &str, source_name: &str) -> String {
+    let display_name = analysis
+        .parameters
+        .get("display_name")
+        .and_then(serde_json::Value::as_str);
+    let legacy_analysis_name = Path::new(source_name)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .map(|stem| format!("{stem} Analysis"));
+
+    match display_name {
+        Some(name)
+            if category == "analysis" && legacy_analysis_name.as_deref() == Some(name) =>
+        {
+            source_name.to_owned()
+        }
+        Some(name) => name.to_owned(),
+        None if category == "morph" => format!("{source_name} Morph"),
+        None => source_name.to_owned(),
+    }
+}
+
 fn analysis_name(
     id: &str,
     analyses: &BTreeMap<AnalysisId, &Analysis>,
@@ -970,16 +982,13 @@ fn analysis_name(
 ) -> Option<String> {
     let analysis_id = AnalysisId::new(id.to_owned()).ok()?;
     let analysis = analyses.get(&analysis_id)?;
-    analysis
-        .parameters
-        .get("display_name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            sources
-                .get(&analysis.source_id)
-                .map(|source| format!("{} Analysis", source.name))
-        })
+    let source = sources.get(&analysis.source_id)?;
+    let category = match analysis.backend.id.as_str() {
+        "spivac.region_extraction" => "region",
+        "spivac.spectral_morph" => "morph",
+        _ => "analysis",
+    };
+    Some(analysis_material_name(analysis, category, &source.name))
 }
 
 fn node_presentation(operation: &Transformation) -> (String, String) {
@@ -1514,7 +1523,16 @@ mod tests {
         assert!(!overview.is_saved);
         assert_eq!(overview.path, "Unsaved workspace");
         assert_eq!(overview.materials.len(), 1);
-        assert_eq!(overview.materials[0].name, "Bell Tone Analysis");
+        assert_eq!(overview.materials[0].name, "Bell Tone.wav");
+        let mut legacy_analysis = loaded.session.analyses[0].clone();
+        legacy_analysis.parameters.insert(
+            "display_name".into(),
+            serde_json::json!("Bell Tone Analysis"),
+        );
+        assert_eq!(
+            analysis_material_name(&legacy_analysis, "analysis", "Bell Tone.wav"),
+            "Bell Tone.wav"
+        );
         let SourceLocation::AbsoluteFile { uri, .. } = &loaded.session.sources[0].location else {
             panic!("audio source should remain linked to its original file");
         };
